@@ -29,6 +29,8 @@ from src.api.schemas import (
     ConversationListResponse,
     CreatePipelineDraftRequest,
     CreatePipelineDraftResponse,
+    PipelineAgentConfig,
+    UpdatePipelineAgentRequest,
     PipelineRun,
     PasswordLoginRequest,
     StartPipelineResponse,
@@ -84,7 +86,7 @@ app.add_middleware(
     allow_origins=_cors_origins(),
     allow_origin_regex=r"http://(127\.0\.0\.1|localhost):\d+",
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT"],
     allow_headers=["*"],
 )
 
@@ -525,6 +527,25 @@ def create_conversation(
 ) -> CreateConversationResponse:
     conversation = orchestrator.create_conversation(request.title)
     return CreateConversationResponse(id=conversation.id, sessionNumber=conversation.sessionNumber)
+
+
+@app.get("/api/v1/pipeline-agents", response_model=list[PipelineAgentConfig])
+def list_pipeline_agents(
+    orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
+) -> list[PipelineAgentConfig]:
+    return orchestrator.list_agent_configs()
+
+
+@app.put("/api/v1/pipeline-agents/{agent_id}", response_model=PipelineAgentConfig)
+def update_pipeline_agent(
+    agent_id: str,
+    request: UpdatePipelineAgentRequest,
+    orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
+) -> PipelineAgentConfig:
+    try:
+        return orchestrator.update_agent_config(agent_id, request)
+    except ValueError as exc:
+        raise api_error(404, "NOT_FOUND", str(exc), {"agentId": agent_id}) from exc
 
 
 @app.get("/api/v1/conversations", response_model=ConversationListResponse)

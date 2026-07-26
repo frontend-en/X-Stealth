@@ -351,15 +351,61 @@ class PostCandidate(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class PipelineAgentConfig(BaseModel):
+    """Editable operator-facing configuration for one fixed pipeline stage."""
+
+    id: str
+    sequence: int = Field(ge=1, le=20)
+    name: str = Field(min_length=1, max_length=80)
+    russianName: str = Field(min_length=1, max_length=120)
+    role: str = Field(min_length=1, max_length=240)
+    description: str = Field(min_length=1, max_length=600)
+    instructions: str = Field(min_length=1, max_length=6000)
+    usesWebSearch: bool = False
+    updatedAt: datetime
+
+
+class UpdatePipelineAgentRequest(BaseModel):
+    """The mutable subset of a pipeline agent configuration."""
+
+    name: str = Field(min_length=1, max_length=80)
+    russianName: str = Field(min_length=1, max_length=120)
+    role: str = Field(min_length=1, max_length=240)
+    description: str = Field(min_length=1, max_length=600)
+    instructions: str = Field(min_length=1, max_length=6000)
+
+
+class PipelineUsage(BaseModel):
+    """Measured model usage and the applicable local price snapshot for one run or stage."""
+
+    model: str = ""
+    inputTokens: int = Field(default=0, ge=0)
+    cachedInputTokens: int = Field(default=0, ge=0)
+    outputTokens: int = Field(default=0, ge=0)
+    reasoningTokens: int = Field(default=0, ge=0)
+    webSearchCalls: int = Field(default=0, ge=0)
+    pricingAvailable: bool = False
+    inputCostUsd: float = Field(default=0, ge=0)
+    outputCostUsd: float = Field(default=0, ge=0)
+    webSearchCostUsd: float = Field(default=0, ge=0)
+    totalCostUsd: float = Field(default=0, ge=0)
+
+
 class PipelineStage(BaseModel):
     id: str
     name: str
     role: str
+    russianName: str = ""
+    description: str = ""
+    instructions: str = ""
+    sequence: int = 0
+    usesWebSearch: bool = False
     status: PipelineStageStatus = "pending"
     summary: str = ""
     output: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     artifacts: list[PipelineArtifact] = Field(default_factory=list)
+    usage: PipelineUsage = Field(default_factory=PipelineUsage)
     startedAt: datetime | None = None
     finishedAt: datetime | None = None
     error: str | None = None
@@ -374,6 +420,7 @@ class PipelineRun(BaseModel):
     stages: list[PipelineStage]
     candidates: list[PostCandidate] = Field(default_factory=list)
     finalRecommendation: str = ""
+    usage: PipelineUsage = Field(default_factory=PipelineUsage)
     createdAt: datetime
     updatedAt: datetime
     completedAt: datetime | None = None

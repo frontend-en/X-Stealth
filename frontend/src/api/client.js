@@ -176,6 +176,17 @@ export function getPipelineRun(runId) {
   return request(`/api/v1/pipeline-runs/${runId}`);
 }
 
+export function getPipelineAgents() {
+  return request("/api/v1/pipeline-agents");
+}
+
+export function updatePipelineAgent(agentId, values) {
+  return request(`/api/v1/pipeline-agents/${agentId}`, {
+    method: "PUT",
+    body: JSON.stringify(values)
+  });
+}
+
 export function getLatestTrendReport() {
   return request("/api/v1/trend-radar/latest");
 }

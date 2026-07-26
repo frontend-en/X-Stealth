@@ -17,9 +17,12 @@ from src.api.schemas import (
     ConversationDetail,
     ConversationSummary,
     PipelineArtifact,
+    PipelineAgentConfig,
     PipelineRun,
     PipelineStage,
+    PipelineUsage,
     PostCandidate,
+    UpdatePipelineAgentRequest,
 )
 from src.config import Settings
 from src.database import PostgresStore
@@ -27,16 +30,146 @@ from src.services.queue_service import QueueService
 from src.services.trend_radar import TrendReportStore
 
 
-STAGES = (
-    ("trend_research", "Trend Researcher", "Проверяет публичный контекст и источники"),
-    ("strategy", "Content Strategist", "Определяет угол, аудиторию и CTA"),
-    ("ghostwriter", "Ghostwriter", "Готовит три оригинальных варианта"),
-    ("hook_editor", "Hook Editor", "Усиливает ясность первого абзаца"),
-    ("brand_editor", "Brand & Clarity Editor", "Приводит текст к тону и языку"),
-    ("fact_policy", "Fact & Policy Reviewer", "Проверяет факты, риски и правила"),
-    ("chief", "Chief Agent", "Собирает итог и рекомендации"),
+DEFAULT_AGENT_CONFIGS = (
+    {
+        "id": "trend_research",
+        "sequence": 1,
+        "name": "Trend Researcher",
+        "russianName": "Аналитик трендов",
+        "role": "Проверяет публичный контекст и источники",
+        "description": "Собирает проверяемые сигналы и источники для дальнейшей работы команды.",
+        "instructions": "Изучи только публично доступный контекст задачи. Выдели свежие, релевантные сигналы, "
+        "проверь происхождение фактов и передай ссылки с краткими выводами. Не делай выводов без источника.",
+        "usesWebSearch": True,
+    },
+    {
+        "id": "strategy",
+        "sequence": 2,
+        "name": "Content Strategist",
+        "russianName": "Контент-стратег",
+        "role": "Определяет угол, аудиторию и CTA",
+        "description": "Превращает исходную задачу и исследование в ясный редакционный план.",
+        "instructions": "Сформулируй один понятный угол материала для экспертной B2B-аудитории. Определи полезный "
+        "тезис, аудиторию, доказательства и уместный CTA. Используй только контекст из предыдущих этапов.",
+        "usesWebSearch": False,
+    },
+    {
+        "id": "ghostwriter",
+        "sequence": 3,
+        "name": "Ghostwriter",
+        "russianName": "Автор черновиков",
+        "role": "Готовит три оригинальных варианта",
+        "description": "Пишет несколько самостоятельных вариантов поста по утверждённой стратегии.",
+        "instructions": "Подготовь три оригинальных коротких варианта поста по стратегии. Каждый вариант должен быть "
+        "самодостаточным, конкретным, полезным и укладываться в лимит X. Не добавляй неподтверждённые факты.",
+        "usesWebSearch": False,
+    },
+    {
+        "id": "hook_editor",
+        "sequence": 4,
+        "name": "Hook Editor",
+        "russianName": "Редактор первой строки",
+        "role": "Усиливает ясность первого абзаца",
+        "description": "Проверяет, что начало поста понятно, конкретно и оправдывает внимание читателя.",
+        "instructions": "Отредактируй начало каждого варианта: быстро назови тему, убери двусмысленность и общие слова. "
+        "Сохрани смысл, тон и проверяемость исходного текста.",
+        "usesWebSearch": False,
+    },
+    {
+        "id": "brand_editor",
+        "sequence": 5,
+        "name": "Brand & Clarity Editor",
+        "russianName": "Редактор тона и ясности",
+        "role": "Приводит текст к тону бренда",
+        "description": "Выравнивает язык, структуру и пользу текста без маркетинговых обещаний.",
+        "instructions": "Сделай текст ясным, спокойным и профессиональным. Убери клише, преувеличения и лишние слова; "
+        "сохрани факты, полезный вывод и естественный язык.",
+        "usesWebSearch": False,
+    },
+    {
+        "id": "fact_policy",
+        "sequence": 6,
+        "name": "Fact & Policy Reviewer",
+        "russianName": "Проверяющий факты и правила",
+        "role": "Проверяет факты, риски и правила",
+        "description": "Отмечает неподтверждённые утверждения, риски и нарушения редакционных ограничений.",
+        "instructions": "Проверь утверждения на соответствие переданным источникам и контексту. Отметь риски, "
+        "неподтверждённые формулировки и несоответствия ограничениям. Не выдумывай подтверждения.",
+        "usesWebSearch": False,
+    },
+    {
+        "id": "chief",
+        "sequence": 7,
+        "name": "Chief Agent",
+        "russianName": "Главный редактор",
+        "role": "Собирает итог и рекомендации",
+        "description": "Сводит работу команды в понятную рекомендацию для ручного выбора черновика.",
+        "instructions": "Сравни варианты и замечания предыдущих этапов. Дай короткую обоснованную рекомендацию, "
+        "не публикуй текст и не выдавай неподтверждённые утверждения за факты.",
+        "usesWebSearch": False,
+    },
 )
+
+
+# This guidance is applied at runtime instead of being copied into editable agent
+# configurations. That keeps the creative standards consistent for every run
+# while preserving an operator's stage-specific instructions.
+VIRAL_WRITING_STAGE_IDS = frozenset({"strategy", "ghostwriter", "hook_editor", "brand_editor", "chief"})
+
+VIRAL_WRITING_GUIDANCE = """
+Use the Philosophical Post framework as an ethical editorial lens. Its purpose is
+to articulate a real audience tension clearly and memorably, not to manipulate,
+pressure, or manufacture engagement.
+
+First identify the available context: domain expertise, audience pain point,
+unique observation, intended belief or behavior shift, personal connection,
+resonant examples or metaphors, and desired tone. When an item is absent, state
+the smallest useful follow-up question in output.contextQuestions rather than
+inventing it. This pipeline is single-pass, so continue with clearly labelled
+assumptions when there is enough context to draft.
+
+For the three draft archetypes, use one distinct archetype per candidate:
+- The Patient Observer validates a struggle before offering measured hope. It
+  can move through time or accumulated effort and turns toward an insight that
+  arrives gradually or all at once.
+- The Dramatic Prophet uses vivid, non-violent metaphor and intensity to invite
+  a reset of perspective. Never urge real-world destruction, reckless action,
+  hostility, or coercion.
+- The Quiet Devastator makes a plain observation or comparison that exposes a
+  larger tension, then ends with a restrained, lingering reflection. It gives
+  no prescription.
+
+Every candidate needs a concrete hook, tension, escalation or comparison, a
+clear turn (for example, "but", "then", or "yet"), and a resolution or
+reflection. Address the reader directly only where it sounds natural. Prefer
+plain language, short paragraphs, one original memorable phrase, and enough
+specificity to be useful while leaving room for honest reader interpretation.
+
+Do not promise virality, exploit vulnerability, use artificial urgency,
+engagement bait, in-group/out-group pressure, emojis, hashtags, citations in
+the post text, unsupported claims, or appeals to authority. Facts still need
+supporting source artifacts for the review stage.
+
+The application contract takes precedence over long-form examples of this
+framework: return at most three original, X-ready candidates, each no more than
+280 characters. Do not pad or truncate a longer post to meet that limit.
+""".strip()
+
+VIRAL_WRITING_STAGE_GUIDANCE = {
+    "strategy": "Map the available context into one editorial angle and identify the audience tension, desired shift, and best-fitting archetype.",
+    "ghostwriter": "Return exactly three concise candidates: one Patient Observer, one Dramatic Prophet, and one Quiet Devastator.",
+    "hook_editor": "Ensure each opening earns attention through a clear human tension, not sensationalism, ambiguity, or engagement bait.",
+    "brand_editor": "Preserve the archetype distinction while removing cliches, coercive language, exaggeration, and unsupported certainty.",
+    "chief": "Recommend the candidate that best fits the stated audience and desired shift; explain the editorial fit without claiming it will perform virally.",
+}
 TERMINAL_STATES = {"completed", "failed", "interrupted"}
+
+# Standard API prices per token, captured on 2026-07-24. Keep unknown model IDs
+# measurable, but do not invent a dollar value for them.
+MODEL_PRICING_USD = {
+    "gpt-5.6-luna": {"input": 1 / 1_000_000, "cached_input": 0.10 / 1_000_000, "output": 6 / 1_000_000},
+}
+WEB_SEARCH_CALL_COST_USD = 10 / 1_000
 
 
 class StageResult(BaseModel):
@@ -48,6 +181,7 @@ class StageResult(BaseModel):
     sources: list[PipelineArtifact] = Field(default_factory=list)
     candidates: list[PostCandidate] = Field(default_factory=list, max_length=3)
     finalRecommendation: str = Field(default="", max_length=1200)
+    usage: PipelineUsage = Field(default_factory=PipelineUsage)
 
 
 class OpenAIStageClient:
@@ -79,7 +213,53 @@ class OpenAIStageClient:
             tools=tools,
         )
         raw = getattr(response, "output_text", "")
-        return StageResult.model_validate(self._normalize_result(self._json_object(raw)))
+        result = StageResult.model_validate(self._normalize_result(self._json_object(raw)))
+        result.usage = self._usage_from_response(response, self.settings.openai_model)
+        return result
+
+    @staticmethod
+    def _usage_from_response(response: Any, configured_model: str) -> PipelineUsage:
+        """Read billable counters from a Responses API object without relying on SDK internals."""
+
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "input_tokens_details", None)
+        output_details = getattr(usage, "output_tokens_details", None)
+        input_tokens = _usage_value(usage, "input_tokens")
+        cached_input_tokens = min(input_tokens, _usage_value(details, "cached_tokens"))
+        output_tokens = _usage_value(usage, "output_tokens")
+        reasoning_tokens = _usage_value(output_details, "reasoning_tokens")
+        web_search_calls = sum(
+            _usage_item_type(item) == "web_search_call"
+            for item in (getattr(response, "output", None) or [])
+        )
+        model = str(getattr(response, "model", "") or configured_model)
+        pricing = MODEL_PRICING_USD.get(model)
+        if pricing is None:
+            return PipelineUsage(
+                model=model,
+                inputTokens=input_tokens,
+                cachedInputTokens=cached_input_tokens,
+                outputTokens=output_tokens,
+                reasoningTokens=reasoning_tokens,
+                webSearchCalls=web_search_calls,
+            )
+
+        input_cost = (input_tokens - cached_input_tokens) * pricing["input"] + cached_input_tokens * pricing["cached_input"]
+        output_cost = output_tokens * pricing["output"]
+        web_search_cost = web_search_calls * WEB_SEARCH_CALL_COST_USD
+        return PipelineUsage(
+            model=model,
+            inputTokens=input_tokens,
+            cachedInputTokens=cached_input_tokens,
+            outputTokens=output_tokens,
+            reasoningTokens=reasoning_tokens,
+            webSearchCalls=web_search_calls,
+            pricingAvailable=True,
+            inputCostUsd=round(input_cost, 8),
+            outputCostUsd=round(output_cost, 8),
+            webSearchCostUsd=round(web_search_cost, 8),
+            totalCostUsd=round(input_cost + output_cost + web_search_cost, 8),
+        )
 
     @staticmethod
     def _json_object(value: str) -> dict[str, Any]:
@@ -175,6 +355,29 @@ class PipelineStore:
             updated_at=item.updatedAt, status=item.status,
         )
 
+    def save_agent_config(self, item: PipelineAgentConfig) -> None:
+        self.store.upsert("pipeline_agent_configs", item.model_dump(mode="json"), updated_at=item.updatedAt)
+
+    def ensure_agent_configs(self) -> None:
+        with self._lock:
+            existing = {item.id for item in self.agent_configs()}
+            now = _now()
+            for raw in DEFAULT_AGENT_CONFIGS:
+                if raw["id"] not in existing:
+                    self.save_agent_config(PipelineAgentConfig(**raw, updatedAt=now))
+
+    def agent_configs(self) -> list[PipelineAgentConfig]:
+        configs = [
+            item
+            for raw in self.store.list("pipeline_agent_configs", order_by="id")
+            if (item := PipelineAgentConfig.model_validate(raw))
+        ]
+        return sorted(configs, key=lambda item: item.sequence)
+
+    def agent_config(self, agent_id: str) -> PipelineAgentConfig | None:
+        raw = self.store.get("pipeline_agent_configs", agent_id)
+        return PipelineAgentConfig.model_validate(raw) if raw else None
+
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         return self._conversations().get(conversation_id)
 
@@ -259,7 +462,28 @@ class PipelineOrchestrator:
         self.trend_reports = TrendReportStore(store)
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self.store.ensure_agent_configs()
         self.store.mark_incomplete_as_interrupted()
+
+    def list_agent_configs(self) -> list[PipelineAgentConfig]:
+        self.store.ensure_agent_configs()
+        return self.store.agent_configs()
+
+    def update_agent_config(self, agent_id: str, request: UpdatePipelineAgentRequest) -> PipelineAgentConfig:
+        with self.store._lock:
+            self.store.ensure_agent_configs()
+            current = self.store.agent_config(agent_id)
+            if current is None:
+                raise ValueError("Pipeline agent was not found.")
+            updated = PipelineAgentConfig(
+                id=current.id,
+                sequence=current.sequence,
+                usesWebSearch=current.usesWebSearch,
+                updatedAt=_now(),
+                **request.model_dump(),
+            )
+            self.store.save_agent_config(updated)
+            return updated
 
     def create_conversation(self, title: str) -> Conversation:
         with self.store._lock:
@@ -324,11 +548,24 @@ class PipelineOrchestrator:
         content = content.strip()
         now = _now()
         message = ChatMessage(id=_id("message"), conversationId=conversation_id, role="user", content=content, createdAt=now)
+        configs = self.list_agent_configs()
         run = PipelineRun(
             id=_id("pipeline"),
             conversationId=conversation_id,
             messageId=message.id,
-            stages=[PipelineStage(id=stage_id, name=name, role=role) for stage_id, name, role in STAGES],
+            stages=[
+                PipelineStage(
+                    id=config.id,
+                    name=config.name,
+                    russianName=config.russianName,
+                    role=config.role,
+                    description=config.description,
+                    instructions=config.instructions,
+                    sequence=config.sequence,
+                    usesWebSearch=config.usesWebSearch,
+                )
+                for config in configs
+            ],
             createdAt=now,
             updatedAt=now,
         )
@@ -418,7 +655,11 @@ class PipelineOrchestrator:
             stage.error = None
             self._save_run(run, "stage_started", {"stageId": stage.id})
             try:
-                result = await self.client.run(stage.id, self._prompt(run, user_message, stage), use_web_search=stage.id == "trend_research")
+                result = await self.client.run(
+                    stage.id,
+                    self._prompt(run, user_message, stage),
+                    use_web_search=stage.usesWebSearch,
+                )
             except Exception as exc:
                 stage.status = "failed"
                 stage.error = str(exc)
@@ -431,6 +672,7 @@ class PipelineOrchestrator:
             stage.output = result.output
             stage.warnings = result.warnings
             stage.artifacts = result.sources
+            stage.usage = result.usage
             stage.finishedAt = _now()
             if result.candidates:
                 run.candidates = result.candidates[:3]
@@ -441,7 +683,7 @@ class PipelineOrchestrator:
         run.status = "completed"
         run.progress = 100
         run.completedAt = _now()
-        self._save_run(run, "run_completed")
+        self._save_run(run, "run_completed", publish=False)
         assistant = ChatMessage(
             id=_id("message"),
             conversationId=run.conversationId,
@@ -455,12 +697,22 @@ class PipelineOrchestrator:
         if conversation is not None:
             conversation.updatedAt = _now()
             self.store.save_conversation(conversation)
+        self._publish(run.id, "run_completed", {"run": run.model_dump(mode="json")})
 
-    def _save_run(self, run: PipelineRun, event_type: str, details: dict[str, Any] | None = None) -> None:
+    def _save_run(
+        self,
+        run: PipelineRun,
+        event_type: str,
+        details: dict[str, Any] | None = None,
+        *,
+        publish: bool = True,
+    ) -> None:
         run.updatedAt = _now()
         run.progress = round(100 * sum(stage.status == "completed" for stage in run.stages) / len(run.stages))
+        run.usage = _aggregate_usage(stage.usage for stage in run.stages)
         self.store.save_run(run)
-        self._publish(run.id, event_type, {"run": run.model_dump(mode="json"), **(details or {})})
+        if publish:
+            self._publish(run.id, event_type, {"run": run.model_dump(mode="json"), **(details or {})})
 
     def _publish(self, run_id: str, event_type: str, data: dict[str, Any]) -> None:
         for queue in self.subscribers.get(run_id, set()):
@@ -489,6 +741,15 @@ class PipelineOrchestrator:
             {
                 "stage": stage.id,
                 "role": stage.name,
+                "stageInstructions": stage.instructions,
+                "viralWritingGuidance": (
+                    {
+                        "framework": VIRAL_WRITING_GUIDANCE,
+                        "stageFocus": VIRAL_WRITING_STAGE_GUIDANCE[stage.id],
+                    }
+                    if stage.id in VIRAL_WRITING_STAGE_IDS
+                    else None
+                ),
                 "operatorMessage": message,
                 "language": "Russian unless the operator message is clearly another language",
                 "defaultAudience": "expert B2B",
@@ -506,6 +767,49 @@ class PipelineOrchestrator:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _usage_value(value: Any, field: str) -> int:
+    """Read an integer field from an SDK object or a dict and normalize invalid values."""
+
+    raw = value.get(field) if isinstance(value, dict) else getattr(value, field, 0)
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_item_type(item: Any) -> str:
+    return str(item.get("type", "") if isinstance(item, dict) else getattr(item, "type", ""))
+
+
+def _aggregate_usage(usages: Any) -> PipelineUsage:
+    items = [item for item in usages if item.model]
+    if not items:
+        return PipelineUsage()
+    model_names = {item.model for item in items}
+    input_tokens = sum(item.inputTokens for item in items)
+    cached_input_tokens = sum(item.cachedInputTokens for item in items)
+    output_tokens = sum(item.outputTokens for item in items)
+    reasoning_tokens = sum(item.reasoningTokens for item in items)
+    web_search_calls = sum(item.webSearchCalls for item in items)
+    pricing_available = all(item.pricingAvailable for item in items)
+    input_cost = sum(item.inputCostUsd for item in items)
+    output_cost = sum(item.outputCostUsd for item in items)
+    web_search_cost = sum(item.webSearchCostUsd for item in items)
+    return PipelineUsage(
+        model=items[0].model if len(model_names) == 1 else "mixed",
+        inputTokens=input_tokens,
+        cachedInputTokens=cached_input_tokens,
+        outputTokens=output_tokens,
+        reasoningTokens=reasoning_tokens,
+        webSearchCalls=web_search_calls,
+        pricingAvailable=pricing_available,
+        inputCostUsd=round(input_cost, 8),
+        outputCostUsd=round(output_cost, 8),
+        webSearchCostUsd=round(web_search_cost, 8),
+        totalCostUsd=round(input_cost + output_cost + web_search_cost, 8),
+    )
 
 
 def _id(prefix: str) -> str:

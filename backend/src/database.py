@@ -23,6 +23,7 @@ STATE_TABLES = frozenset(
         "conversations",
         "chat_messages",
         "pipeline_runs",
+        "pipeline_agent_configs",
         "trend_reports",
     }
 )
@@ -101,6 +102,12 @@ class PostgresStore:
                     status TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS pipeline_runs_conversation_idx ON pipeline_runs (conversation_id, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS pipeline_agent_configs (
+                    id TEXT PRIMARY KEY,
+                    payload JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS pipeline_agent_configs_updated_idx ON pipeline_agent_configs (updated_at DESC);
                 CREATE TABLE IF NOT EXISTS trend_reports (
                     id TEXT PRIMARY KEY,
                     payload JSONB NOT NULL,
@@ -121,6 +128,9 @@ class PostgresStore:
             )
             cursor.execute(
                 "INSERT INTO schema_migrations (version) VALUES ('002_remove_legacy_file_storage') ON CONFLICT DO NOTHING"
+            )
+            cursor.execute(
+                "INSERT INTO schema_migrations (version) VALUES ('003_pipeline_agent_configs') ON CONFLICT DO NOTHING"
             )
         self._schema_ready = True
 
