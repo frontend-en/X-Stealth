@@ -1,5 +1,5 @@
 loguru==0.7.3
-playwright==1.52.0
+cryptography>=44,<46
 pydantic>=2.12,<3
 pydantic-settings>=2.11,<3
 tenacity==9.1.2

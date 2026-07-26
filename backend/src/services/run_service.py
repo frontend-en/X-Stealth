@@ -15,6 +15,7 @@ from src.services.quality_service import QualityService
 from src.services.artifact_service import ArtifactService
 from src.services.queue_service import QueueService, validate_post_text
 from src.database import PostgresStore
+from src.services.x_oauth import XOAuthService
 
 
 class RunService:
@@ -27,16 +28,19 @@ class RunService:
         artifact_service: ArtifactService,
         store: PostgresStore,
         publisher: Publisher | None = None,
+        user_id: str | None = None,
+        oauth: XOAuthService | None = None,
     ) -> None:
         self.settings = settings
         self.queue_service = queue_service
         self.artifact_service = artifact_service
-        self.publisher = publisher or XPublisher(settings)
+        self.publisher = publisher or XPublisher(settings, oauth or XOAuthService(settings, store))
         self.store = store
         self.quality_service = QualityService()
         self.funnel_service = FunnelService(store)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._owns_publish_lock = False
+        self.user_id = user_id
 
     def list_runs(self, limit: int = 50) -> list[RunRecord]:
         runs = self._read_runs()
@@ -62,6 +66,8 @@ class RunService:
             finishedAt=now,
             message="Dry run completed. Publishing was skipped.",
             artifacts=[],
+            userId=item.userId if item else self.user_id,
+            xAccountId=item.xAccountId if item else None,
         )
         if item is None:
             run.status = "failed"
@@ -99,15 +105,17 @@ class RunService:
     def can_start_publish(self, queue_item_id: str | None = None) -> tuple[bool, str | None]:
         if self.settings.dry_run or not self.settings.posting_enabled:
             return False, "Publishing is disabled by backend configuration."
-        if not self.settings.auth_state_path.exists():
-            return False, "Auth state is missing."
         if any(not task.done() for task in self._tasks.values()):
             return False, "Another publish run is already active."
         if self.store is not None and self.store.publish_locked():
             return False, "Another publish run is already active."
         if self.store is None and self._publish_lock_path.exists():
             return False, "Another publish run is already active."
-        next_allowed_at = self.next_publish_allowed_at()
+        account_id: str | None = None
+        if queue_item_id is not None:
+            candidate = self.queue_service.get_item(queue_item_id)
+            account_id = candidate.xAccountId if candidate else None
+        next_allowed_at = self.next_publish_allowed_at(account_id)
         if next_allowed_at is not None and self._now() < next_allowed_at:
             return False, f"Next publish attempt is allowed at {next_allowed_at.isoformat()}."
         if queue_item_id is not None:
@@ -116,6 +124,8 @@ class RunService:
                 return False, "Queue item was not found."
             if item.status != "approved":
                 return False, "Queue item must be approved before publishing."
+            if not item.xAccountId:
+                return False, "Choose a connected X account before publishing."
             if not self._has_successful_dry_run(item):
                 return False, "A successful dry-run is required after the latest draft change."
             if self._publish_attempt_count(item.id) >= self.settings.scheduler_max_publish_attempts:
@@ -134,6 +144,8 @@ class RunService:
             finishedAt=None,
             message="Publish run queued.",
             artifacts=[],
+            userId=item.userId if item else self.user_id,
+            xAccountId=item.xAccountId if item else None,
         )
         if item is None:
             run.status = "failed"
@@ -181,7 +193,7 @@ class RunService:
         self.funnel_service.log_event(item, status="publish_started", run_id=run.id)
         try:
             try:
-                result = await self.publisher.publish_once(item.text)
+                result = await self.publisher.publish_once(item.text, user_id=item.userId, x_account_id=item.xAccountId)
                 if not result.success:
                     raise RuntimeError(result.message or "Publish run failed.")
             except Exception as exc:
@@ -216,7 +228,7 @@ class RunService:
         return self.artifact_service.list_artifacts(limit=5)
 
     def _read_runs(self) -> list[RunRecord]:
-        return [RunRecord.model_validate(row) for row in self.store.runs()]
+        return [RunRecord.model_validate(row) for row in self.store.runs(user_id=self.user_id)]
 
     def _append_run(self, run: RunRecord) -> None:
         self.store.upsert_run(run.model_dump(mode="json"))
@@ -237,7 +249,7 @@ class RunService:
                 return run.mode == "dry_run" and run.status == "completed"
         return False
 
-    def next_publish_allowed_at(self) -> datetime | None:
+    def next_publish_allowed_at(self, x_account_id: str | None = None) -> datetime | None:
         """Return the UTC time at which a new real publish attempt may start."""
         attempts = [
             run.startedAt
@@ -245,6 +257,7 @@ class RunService:
             if run.mode == "publish"
             and run.status in {"running", "completed", "failed"}
             and run.startedAt is not None
+            and (x_account_id is None or run.xAccountId == x_account_id)
         ]
         if not attempts:
             return None

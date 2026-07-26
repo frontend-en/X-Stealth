@@ -48,15 +48,16 @@ def risk_for_validation(validation: ValidationResult) -> QueueItemRisk:
 class QueueService:
     """Manage queue items persisted in PostgreSQL."""
 
-    def __init__(self, store: PostgresStore) -> None:
+    def __init__(self, store: PostgresStore, user_id: str | None = None) -> None:
         self.store = store
+        self.user_id = user_id
 
     def list_items(self, limit: int = 50, offset: int = 0) -> tuple[list[QueueItem], int]:
-        rows, total = self.store.queue_items(limit=limit, offset=offset)
+        rows, total = self.store.queue_items(limit=limit, offset=offset, user_id=self.user_id)
         return [QueueItem.model_validate(row) for row in rows], total
 
     def get_item(self, item_id: str) -> QueueItem | None:
-        row = self.store.queue_item(item_id)
+        row = self.store.queue_item(item_id, user_id=self.user_id)
         return QueueItem.model_validate(row) if row else None
 
     def get_text(self, item_id: str) -> str | None:
@@ -75,6 +76,7 @@ class QueueService:
         utm_campaign: str | None = None,
         utm_content: str | None = None,
         notes: str = "",
+        x_account_id: str | None = None,
     ) -> QueueItem:
         """Create a queue item in PostgreSQL."""
 
@@ -97,6 +99,8 @@ class QueueService:
             createdAt=now,
             updatedAt=now,
             scheduledFor=scheduled_for,
+            userId=self.user_id,
+            xAccountId=x_account_id,
         )
         self._append_item(item)
         return item
@@ -113,6 +117,7 @@ class QueueService:
         utm_content: str | None = None,
         notes: str | None = None,
         scheduled_for=None,
+        x_account_id: str | None = None,
     ) -> QueueItem | None:
         item = self.get_item(item_id)
         if item is None:
@@ -134,6 +139,7 @@ class QueueService:
                 "utmContent": utm_content if utm_content is not None else item.utmContent,
                 "notes": notes if notes is not None else item.notes,
                 "scheduledFor": scheduled_for if scheduled_for is not None else item.scheduledFor,
+                "xAccountId": x_account_id if x_account_id is not None else item.xAccountId,
                 "updatedAt": self._now(),
                 "approvedAt": None,
                 "dryRunId": None,

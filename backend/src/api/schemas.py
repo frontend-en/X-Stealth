@@ -34,12 +34,30 @@ class HealthResponse(BaseModel):
     time: datetime
 
 
+class AuthSessionResponse(BaseModel):
+    authenticated: bool
+    passwordAccepted: bool = False
+    user: "UserProfile | None" = None
+
+
 class PasswordLoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
-class AuthSessionResponse(BaseModel):
-    authenticated: bool
+class UserProfile(BaseModel):
+    id: str
+    xUserId: str
+    username: str
+    name: str
+
+
+class XAccountResponse(BaseModel):
+    id: str
+    xUserId: str
+    username: str
+    name: str
+    status: Literal["active", "reauthorization_required"]
+    connectedAt: datetime
 
 
 class WarmupScrollRange(BaseModel):
@@ -50,16 +68,10 @@ class WarmupScrollRange(BaseModel):
 class PublicSettingsResponse(BaseModel):
     dryRun: bool
     postingEnabled: bool
-    headless: bool
-    xBaseUrl: str
     logsDir: str
-    screenshotsDir: str
-    tracesDir: str
     minPostIntervalMinutes: int
     nextPublishAllowedAt: datetime | None = None
-    warmupScrollRange: WarmupScrollRange
-    hasAuthState: bool
-    hasProxyConfigured: bool
+    xOAuthConfigured: bool
 
 
 class ValidationResult(BaseModel):
@@ -97,6 +109,8 @@ class QueueItem(BaseModel):
     postedAt: datetime | None = None
     dryRunId: str | None = None
     notes: str = ""
+    userId: str | None = None
+    xAccountId: str | None = None
 
 
 class QueueListResponse(BaseModel):
@@ -123,6 +137,7 @@ class CreateQueueItemRequest(BaseModel):
     utmContent: str | None = Field(default=None, max_length=200)
     notes: str = Field(default="", max_length=2000)
     scheduledFor: datetime | None = None
+    xAccountId: str | None = None
 
 
 class CreateQueueItemResponse(BaseModel):
@@ -139,6 +154,7 @@ class UpdateQueueItemRequest(BaseModel):
     utmContent: str | None = Field(default=None, max_length=200)
     notes: str | None = Field(default=None, max_length=2000)
     scheduledFor: datetime | None = None
+    xAccountId: str | None = None
 
 
 class Artifact(BaseModel):
@@ -170,6 +186,8 @@ class RunRecord(BaseModel):
     message: str | None = None
     qualityScore: int | None = Field(default=None, ge=0, le=100)
     artifacts: list[Artifact] = Field(default_factory=list)
+    userId: str | None = None
+    xAccountId: str | None = None
 
 
 class RunListResponse(BaseModel):

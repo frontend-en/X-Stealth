@@ -11,6 +11,8 @@ services:
   api:
     image: ${BACKEND_IMAGE:-x-stealth-autoposter-backend:prod}
     restart: always
+    environment:
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?DASHBOARD_PASSWORD must be set in .env.prod}
     logging:
       driver: json-file
       options:

@@ -1,7 +1,7 @@
 # =============================================================================
 # X Stealth AutoPoster - Production Dockerfile (Best Practices 2026)
 # =============================================================================
-FROM mcr.microsoft.com/playwright/python:v1.52.0-jammy AS base
+FROM python:3.12-slim AS base
 
 # Security: Create non-root user
 RUN groupadd -r botuser && useradd -r -g botuser botuser
@@ -12,11 +12,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright browsers (Chromium only)
-RUN playwright install --with-deps chromium
-
 # Create necessary directories with correct permissions
-RUN mkdir -p logs screenshots traces data && \
+RUN mkdir -p logs data && \
     chown -R botuser:botuser /app
 
 # Copy application code

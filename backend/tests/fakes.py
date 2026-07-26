@@ -19,22 +19,27 @@ class InMemoryStore:
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
         self.tables["queue_items"][payload["id"]] = payload
 
-    def queue_items(self, limit: int, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
         items = sorted(
             self.tables["queue_items"].values(),
             key=lambda item: (item.get("createdAt") or "", item["id"]),
             reverse=True,
         )
+        if user_id:
+            items = [item for item in items if item.get("userId") == user_id]
         return items[offset : offset + limit], len(items)
 
-    def queue_item(self, item_id: str) -> dict[str, Any] | None:
-        return self.tables["queue_items"].get(item_id)
+    def queue_item(self, item_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+        item = self.tables["queue_items"].get(item_id)
+        return item if item and (not user_id or item.get("userId") == user_id) else None
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         self.tables["runs"][payload["id"]] = payload
 
-    def runs(self, limit: int | None = None) -> list[dict[str, Any]]:
+    def runs(self, limit: int | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
         items = self.list("runs", order_by="started_at DESC, id DESC")
+        if user_id:
+            items = [item for item in items if item.get("userId") == user_id]
         return items if limit is None else items[:limit]
 
     def upsert(self, table: str, payload: dict[str, Any], **_: Any) -> None:

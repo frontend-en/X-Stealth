@@ -31,7 +31,7 @@ async function request(path, options = {}) {
   if (!response.ok) {
     const apiError = payload?.detail?.error || payload?.error;
     const message = apiError?.message || response.statusText || "Запрос не выполнен";
-    if (["AUTH_REQUIRED", "SESSION_EXPIRED"].includes(apiError?.code)) {
+    if (["AUTH_REQUIRED", "PASSWORD_AUTH_REQUIRED", "SESSION_EXPIRED"].includes(apiError?.code)) {
       unauthorizedHandler?.();
       throw new AuthenticationError(message, apiError.code);
     }
@@ -49,15 +49,31 @@ export function getAuthSession() {
   return request("/api/v1/auth/session");
 }
 
-export function login(password) {
+export function loginWithPassword(password) {
   return request("/api/v1/auth/login", {
     method: "POST",
     body: JSON.stringify({ password })
   });
 }
 
+export function startXLogin() {
+  window.location.assign(`${API_BASE_URL}/api/v1/auth/x/login`);
+}
+
 export function logout() {
   return request("/api/v1/auth/logout", { method: "POST" });
+}
+
+export function getXAccounts() {
+  return request("/api/v1/x-accounts");
+}
+
+export function connectXAccount() {
+  window.location.assign(`${API_BASE_URL}/api/v1/x-accounts/connect`);
+}
+
+export function disconnectXAccount(accountId) {
+  return request(`/api/v1/x-accounts/${accountId}`, { method: "DELETE" });
 }
 
 export function getSettings() {
@@ -105,6 +121,13 @@ export function skipQueueItem(queueItemId) {
 export function rejectQueueItem(queueItemId) {
   return request(`/api/v1/queue/${queueItemId}/reject`, {
     method: "POST"
+  });
+}
+
+export function updateQueueItem(queueItemId, values) {
+  return request(`/api/v1/queue/${queueItemId}`, {
+    method: "PATCH",
+    body: JSON.stringify(values)
   });
 }
 

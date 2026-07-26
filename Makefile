@@ -23,7 +23,7 @@ VPS_SSH_KEY ?=
 VPS_TARGET = $(VPS_USER)@$(VPS_HOST)
 VPS_SSH_KEY_ARG = $(if $(VPS_SSH_KEY),-i "$(VPS_SSH_KEY)",)
 VPS_SSH = ssh -p $(VPS_PORT) -o BatchMode=yes -o StrictHostKeyChecking=accept-new $(VPS_SSH_KEY_ARG)
-DEPLOY_TAR_EXCLUDES = --exclude-vcs --exclude=.env --exclude=.env.local --exclude=.env.prod --exclude=backend/auth.json --exclude=backend/.venv --exclude=backend/__pycache__ --exclude=backend/**/__pycache__ --exclude=backend/logs --exclude=backend/screenshots --exclude=backend/traces --exclude=frontend/node_modules --exclude=frontend/dist
+DEPLOY_TAR_EXCLUDES = --exclude-vcs --exclude=.env --exclude=.env.local --exclude=.env.prod --exclude=backend/.venv --exclude=backend/__pycache__ --exclude=backend/**/__pycache__ --exclude=backend/logs --exclude=backend/screenshots --exclude=backend/traces --exclude=frontend/node_modules --exclude=frontend/dist
 
 .PHONY: help
 help:
@@ -173,11 +173,10 @@ require-vps:
 	@test -n "$(VPS_HOST)" || { echo "Missing VPS_HOST. Example: make prod-first-deploy VPS_HOST=203.0.113.10" >&2; exit 1; }
 
 # Run this from the machine that owns the SSH private key. The archive omits
-# secrets and runtime artifacts; existing remote .env.prod and auth.json stay
-# untouched. On first run, safe defaults and an empty protected auth.json are
-# created on the VPS.
+# secrets and runtime artifacts; an existing remote .env.prod stays untouched.
+# On first run, the production template is created for the operator to review.
 prod-first-deploy: require-vps
 	@echo "Uploading application source to $(VPS_TARGET):$(VPS_PATH)"
 	tar -czf - $(DEPLOY_TAR_EXCLUDES) . | $(VPS_SSH) "$(VPS_TARGET)" "mkdir -p '$(VPS_PATH)' && tar -xzf - -C '$(VPS_PATH)'"
 	@echo "Building and starting the production stack on $(VPS_TARGET)"
-	$(VPS_SSH) "$(VPS_TARGET)" "set -eu; cd '$(VPS_PATH)'; test -f .env.prod || cp .env.prod.example .env.prod; mkdir -p backend/data backend/logs backend/screenshots backend/traces; chown -R 999:999 backend/data backend/logs backend/screenshots backend/traces; test -f backend/auth.json || { umask 077; : > backend/auth.json; }; chown 999:999 backend/auth.json; chmod 600 backend/auth.json; make prod-config >/dev/null; make prod-build; make prod-up; make prod-ps; make prod-health"
+	$(VPS_SSH) "$(VPS_TARGET)" "set -eu; cd '$(VPS_PATH)'; if ! test -f .env.prod; then cp .env.prod.example .env.prod; echo 'Created .env.prod. Configure its secrets and public OAuth URLs, then run make prod-first-deploy again.' >&2; exit 2; fi; mkdir -p backend/data backend/logs backend/screenshots backend/traces; chown -R 999:999 backend/data backend/logs backend/screenshots backend/traces; make prod-config >/dev/null; make prod-build; make prod-up; make prod-ps; make prod-health"

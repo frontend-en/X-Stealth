@@ -11,5 +11,5 @@ class FakePublisher:
     def __init__(self, result: PublishResult | None = None) -> None:
         self.result = result or PublishResult(success=True, message="Fake publish completed.")
 
-    async def publish_once(self, text: str) -> PublishResult:
+    async def publish_once(self, text: str, *, user_id: str | None = None, x_account_id: str | None = None) -> PublishResult:
         return self.result

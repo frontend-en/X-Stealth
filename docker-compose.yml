@@ -26,39 +26,27 @@ services:
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
       AUTH_SESSION_TTL_MINUTES: ${AUTH_SESSION_TTL_MINUTES:-480}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://127.0.0.1:5173}
+      X_OAUTH_CLIENT_ID: ${X_OAUTH_CLIENT_ID:-}
+      X_OAUTH_CLIENT_SECRET: ${X_OAUTH_CLIENT_SECRET:-}
+      X_OAUTH_REDIRECT_URI: ${X_OAUTH_REDIRECT_URI:-}
+      X_TOKEN_ENCRYPTION_KEY: ${X_TOKEN_ENCRYPTION_KEY:-}
+      LEGACY_OWNER_X_USER_ID: ${LEGACY_OWNER_X_USER_ID:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
       DRY_RUN: ${DRY_RUN:-true}
       POSTING_ENABLED: ${POSTING_ENABLED:-false}
       DATABASE_URL: ${DOCKER_DATABASE_URL:?DOCKER_DATABASE_URL must be set in .env}
-      HEADLESS: ${HEADLESS:-true}
-      X_BASE_URL: ${X_BASE_URL:-https://x.com}
-      SLOW_MO_MS: ${SLOW_MO_MS:-0}
-      VIEWPORT_WIDTH: ${VIEWPORT_WIDTH:-1365}
-      VIEWPORT_HEIGHT: ${VIEWPORT_HEIGHT:-768}
-      AUTH_STATE_PATH: ${AUTH_STATE_PATH:-auth.json}
       DATA_PATH: ${DATA_PATH:-data/tweets.txt}
       LOGS_DIR: ${LOGS_DIR:-logs}
-      SCREENSHOTS_DIR: ${SCREENSHOTS_DIR:-screenshots}
-      TRACES_DIR: ${TRACES_DIR:-traces}
-      MIN_ACTION_DELAY_MS: ${MIN_ACTION_DELAY_MS:-300}
-      MAX_ACTION_DELAY_MS: ${MAX_ACTION_DELAY_MS:-1600}
       MIN_POST_INTERVAL_MINUTES: ${MIN_POST_INTERVAL_MINUTES:-180}
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}
       SCHEDULER_MAX_PUBLISH_ATTEMPTS: ${SCHEDULER_MAX_PUBLISH_ATTEMPTS:-3}
-      WARMUP_MIN_SCROLLS: ${WARMUP_MIN_SCROLLS:-2}
-      WARMUP_MAX_SCROLLS: ${WARMUP_MAX_SCROLLS:-5}
-      NAVIGATION_TIMEOUT_MS: ${NAVIGATION_TIMEOUT_MS:-60000}
-      POST_TIMEOUT_MS: ${POST_TIMEOUT_MS:-45000}
-      PROXY_URL: ${PROXY_URL:-}
     ports:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     volumes:
-      - ./backend/auth.json:/app/auth.json:ro
       - ./backend/data:/app/data
       - ./backend/logs:/app/logs
-      - ./backend/screenshots:/app/screenshots
-      - ./backend/traces:/app/traces
     depends_on:
       postgres:
         condition: service_healthy
@@ -103,35 +91,21 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
+      X_OAUTH_CLIENT_ID: ${X_OAUTH_CLIENT_ID:-}
+      X_OAUTH_CLIENT_SECRET: ${X_OAUTH_CLIENT_SECRET:-}
+      X_OAUTH_REDIRECT_URI: ${X_OAUTH_REDIRECT_URI:-}
+      X_TOKEN_ENCRYPTION_KEY: ${X_TOKEN_ENCRYPTION_KEY:-}
       DRY_RUN: ${DRY_RUN:-true}
       POSTING_ENABLED: ${POSTING_ENABLED:-false}
       DATABASE_URL: ${DOCKER_DATABASE_URL:?DOCKER_DATABASE_URL must be set in .env}
-      HEADLESS: ${HEADLESS:-true}
-      X_BASE_URL: ${X_BASE_URL:-https://x.com}
-      SLOW_MO_MS: ${SLOW_MO_MS:-0}
-      VIEWPORT_WIDTH: ${VIEWPORT_WIDTH:-1365}
-      VIEWPORT_HEIGHT: ${VIEWPORT_HEIGHT:-768}
-      AUTH_STATE_PATH: ${AUTH_STATE_PATH:-auth.json}
       DATA_PATH: ${DATA_PATH:-data/tweets.txt}
       LOGS_DIR: ${LOGS_DIR:-logs}
-      SCREENSHOTS_DIR: ${SCREENSHOTS_DIR:-screenshots}
-      TRACES_DIR: ${TRACES_DIR:-traces}
-      MIN_ACTION_DELAY_MS: ${MIN_ACTION_DELAY_MS:-300}
-      MAX_ACTION_DELAY_MS: ${MAX_ACTION_DELAY_MS:-1600}
       MIN_POST_INTERVAL_MINUTES: ${MIN_POST_INTERVAL_MINUTES:-180}
       SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-30}
       SCHEDULER_MAX_PUBLISH_ATTEMPTS: ${SCHEDULER_MAX_PUBLISH_ATTEMPTS:-3}
-      WARMUP_MIN_SCROLLS: ${WARMUP_MIN_SCROLLS:-2}
-      WARMUP_MAX_SCROLLS: ${WARMUP_MAX_SCROLLS:-5}
-      NAVIGATION_TIMEOUT_MS: ${NAVIGATION_TIMEOUT_MS:-60000}
-      POST_TIMEOUT_MS: ${POST_TIMEOUT_MS:-45000}
-      PROXY_URL: ${PROXY_URL:-}
     volumes:
-      - ./backend/auth.json:/app/auth.json:ro
       - ./backend/data:/app/data
       - ./backend/logs:/app/logs
-      - ./backend/screenshots:/app/screenshots
-      - ./backend/traces:/app/traces
     depends_on:
       postgres:
         condition: service_healthy

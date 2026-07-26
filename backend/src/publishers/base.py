@@ -17,5 +17,5 @@ class PublishResult:
 class Publisher(Protocol):
     """Executor that can attempt one publish operation."""
 
-    async def publish_once(self, text: str) -> PublishResult:
+    async def publish_once(self, text: str, *, user_id: str | None = None, x_account_id: str | None = None) -> PublishResult:
         """Publish or simulate publishing one post."""

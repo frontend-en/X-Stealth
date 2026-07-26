@@ -40,12 +40,17 @@ import {
   getSettings,
   getHealth,
   getAuthSession,
+  loginWithPassword,
   logout,
   rejectQueueItem,
   skipQueueItem,
   startDryRun,
   startPublish,
-  login,
+  startXLogin,
+  getXAccounts,
+  connectXAccount,
+  disconnectXAccount,
+  updateQueueItem,
   setUnauthorizedHandler
 } from "./api/client";
 import AiStudio from "./components/AiStudio";
@@ -178,11 +183,15 @@ function MetricCard({ icon: Icon, label, value, trend, tone }) {
   );
 }
 
-function QueueItemActions({ item, runningAction, settings, onDryRun, onQueueAction, onPublish }) {
+function QueueItemActions({ item, runningAction, settings, accounts = [], onAccountAssign, onDryRun, onQueueAction, onPublish }) {
   const isPublishing = runningAction === `publish-${item.id}`;
 
   return (
     <div className="queue-item-actions">
+      <select className="account-select" aria-label="X account for this post" value={item.xAccountId || ""} disabled={runningAction === `account-${item.id}`} onChange={(event) => onAccountAssign?.(item.id, event.target.value)}>
+        <option value="">Choose X account</option>
+        {accounts.filter((account) => account.status === "active").map((account) => <option key={account.id} value={account.id}>@{account.username}</option>)}
+      </select>
       <button
         type="button"
         className="row-button"
@@ -239,7 +248,7 @@ function QueueItemActions({ item, runningAction, settings, onDryRun, onQueueActi
   );
 }
 
-function QueueCard({ item, runningAction, settings, onDryRun, onQueueAction, onPublish }) {
+function QueueCard({ item, runningAction, settings, accounts, onAccountAssign, onDryRun, onQueueAction, onPublish }) {
   const riskTone = item.risk === "low" ? "low" : "medium";
 
   return (
@@ -284,6 +293,8 @@ function QueueCard({ item, runningAction, settings, onDryRun, onQueueAction, onP
         item={item}
         runningAction={runningAction}
         settings={settings}
+        accounts={accounts}
+        onAccountAssign={onAccountAssign}
         onDryRun={onDryRun}
         onQueueAction={onQueueAction}
         onPublish={onPublish}
@@ -329,22 +340,20 @@ function routeFromLocation() {
   return { view: "dashboard", sessionNumber: null };
 }
 
-function LoginScreen({ onAuthenticated }) {
+function PasswordLoginScreen({ onAccepted }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  async function submit(event) {
+  async function handleSubmit(event) {
     event.preventDefault();
-    if (!password || submitting) return;
     setSubmitting(true);
     setError("");
     try {
-      await login(password);
+      onAccepted(await loginWithPassword(password));
       setPassword("");
-      onAuthenticated();
-    } catch (err) {
-      setError(err.message || "Не удалось войти.");
+    } catch (submitError) {
+      setError(submitError.message || "Не удалось выполнить вход.");
     } finally {
       setSubmitting(false);
     }
@@ -352,29 +361,43 @@ function LoginScreen({ onAuthenticated }) {
 
   return (
     <main className="login-page">
-      <section className="login-card" aria-labelledby="login-title">
+      <section className="login-card" aria-labelledby="password-login-title">
         <div className="login-mark"><ShieldCheck size={30} aria-hidden="true" /></div>
         <p className="eyebrow">X Stealth AutoPoster</p>
-        <h1 id="login-title">Вход в панель</h1>
-        <p className="login-hint">Введите пароль, заданный в <code>DASHBOARD_PASSWORD</code> на сервере.</p>
-        <form className="login-form" onSubmit={submit}>
+        <h1 id="password-login-title">Вход в дашборд</h1>
+        <p className="login-hint">Введите пароль оператора, затем подтвердите личность через X.</p>
+        <form className="login-form" onSubmit={handleSubmit}>
           <label htmlFor="dashboard-password">Пароль</label>
           <input
             id="dashboard-password"
-            name="password"
             type="password"
-            autoComplete="current-password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            disabled={submitting}
-            autoFocus
+            autoComplete="current-password"
             required
+            disabled={submitting}
           />
           {error ? <p className="login-error" role="alert">{error}</p> : null}
-          <button className="primary-button login-submit" type="submit" disabled={submitting || !password}>
-            {submitting ? "Проверяю…" : "Войти"}
+          <button className="primary-button login-submit" type="submit" disabled={submitting}>
+            {submitting ? "Проверяю…" : "Продолжить"}
           </button>
         </form>
+      </section>
+    </main>
+  );
+}
+
+function XLoginScreen() {
+  const callbackError = new URLSearchParams(window.location.search).get("oauth_error");
+  return (
+    <main className="login-page">
+      <section className="login-card" aria-labelledby="login-title">
+        <div className="login-mark"><ShieldCheck size={30} aria-hidden="true" /></div>
+        <p className="eyebrow">X Stealth AutoPoster</p>
+        <h1 id="login-title">Войдите через X</h1>
+        <p className="login-hint">X подтвердит вашу личность. Аккаунт для публикации подключается отдельно.</p>
+        {callbackError ? <p className="login-error" role="alert">{callbackError}</p> : null}
+        <button className="primary-button login-submit" type="button" onClick={startXLogin}>Продолжить с X</button>
       </section>
     </main>
   );
@@ -394,21 +417,25 @@ function Dashboard({ onLogout }) {
   const [route, setRoute] = useState(routeFromLocation);
   const [pendingSection, setPendingSection] = useState("");
   const [now, setNow] = useState(() => Date.now());
+  const [accounts, setAccounts] = useState([]);
+  const [accountBusy, setAccountBusy] = useState(false);
   const view = route.view;
 
   const refresh = useCallback(async () => {
     setError("");
-    const [healthData, settingsData, queueData, runsData] = await Promise.all([
+    const [healthData, settingsData, queueData, runsData, accountsData] = await Promise.all([
       getHealth(),
       getSettings(),
       getQueue(),
-      getRuns()
+      getRuns(),
+      getXAccounts()
     ]);
 
     setHealth(healthData);
     setSettings(settingsData);
     setQueue(queueData.items || []);
     setRuns(runsData.items || []);
+    setAccounts(accountsData || []);
   }, []);
 
   useEffect(() => {
@@ -517,6 +544,19 @@ function Dashboard({ onLogout }) {
     } finally {
       setRunningAction("");
       publishRequestLock.current = false;
+    }
+  }
+
+  async function handleAccountAssignment(itemId, xAccountId) {
+    setRunningAction(`account-${itemId}`);
+    setError("");
+    try {
+      await updateQueueItem(itemId, { xAccountId: xAccountId || null });
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRunningAction("");
     }
   }
 
@@ -637,6 +677,32 @@ function Dashboard({ onLogout }) {
           />
         </section>
 
+        <section className="panel account-panel" aria-labelledby="x-accounts-title">
+          <div className="panel-header">
+            <div>
+              <p className="eyebrow">X publishing</p>
+              <h2 id="x-accounts-title">Connected X accounts</h2>
+            </div>
+            <button className="primary-button" type="button" onClick={connectXAccount}>Connect account</button>
+          </div>
+          {accounts.length ? (
+            <div className="account-list">
+              {accounts.map((account) => (
+                <div className="account-row" key={account.id}>
+                  <div><strong>@{account.username}</strong><span>{account.name}</span></div>
+                  <span className={`badge ${account.status === "active" ? "success" : "warning"}`}>{account.status === "active" ? "Ready" : "Reconnect"}</span>
+                  <button className="row-button warning" type="button" disabled={accountBusy} onClick={async () => {
+                    setAccountBusy(true);
+                    try { await disconnectXAccount(account.id); await refresh(); }
+                    catch (err) { setError(err.message); }
+                    finally { setAccountBusy(false); }
+                  }}>Disconnect</button>
+                </div>
+              ))}
+            </div>
+          ) : <div className="empty-state">Connect an X account before assigning it to a post.</div>}
+        </section>
+
         <section className="dashboard-grid">
           <article className="panel chart-panel">
             <div className="panel-header">
@@ -705,9 +771,8 @@ function Dashboard({ onLogout }) {
               </div>
             </div>
             <div className="settings-list">
-              <span>Авторизация: <strong>{settings?.hasAuthState ? "найдена" : "не найдена"}</strong></span>
-              <span>Без окна браузера: <strong>{settings?.headless ? "включено" : "выключено"}</strong></span>
-              <span>Прокси: <strong>{settings?.hasProxyConfigured ? "настроен" : "не настроен"}</strong></span>
+              <span>OAuth X: <strong>{settings?.xOAuthConfigured ? "configured" : "not configured"}</strong></span>
+              <span>X accounts: <strong>{accounts.length}</strong></span>
               <span>Мин. интервал: <strong>{settings?.minPostIntervalMinutes ?? "-"} мин</strong></span>
               <div className="publish-timing" aria-live="polite">
                 <div className="publish-timing-header">
@@ -787,6 +852,8 @@ function Dashboard({ onLogout }) {
                         item={item}
                         runningAction={runningAction}
                         settings={settings}
+                        accounts={accounts}
+                        onAccountAssign={handleAccountAssignment}
                         onDryRun={handleDryRun}
                         onQueueAction={handleQueueAction}
                         onPublish={handlePublish}
@@ -811,6 +878,8 @@ function Dashboard({ onLogout }) {
                 item={item}
                 runningAction={runningAction}
                 settings={settings}
+                accounts={accounts}
+                onAccountAssign={handleAccountAssignment}
                 onDryRun={handleDryRun}
                 onQueueAction={handleQueueAction}
                 onPublish={handlePublish}
@@ -827,19 +896,19 @@ function Dashboard({ onLogout }) {
 }
 
 function App() {
-  const [authenticated, setAuthenticated] = useState(null);
+  const [session, setSession] = useState(null);
 
   useEffect(() => {
     let active = true;
     setUnauthorizedHandler(() => {
-      if (active) setAuthenticated(false);
+      if (active) setSession({ authenticated: false, passwordAccepted: false });
     });
     getAuthSession()
-      .then((session) => {
-        if (active) setAuthenticated(session.authenticated);
+      .then((nextSession) => {
+        if (active) setSession(nextSession);
       })
       .catch(() => {
-        if (active) setAuthenticated(false);
+        if (active) setSession({ authenticated: false, passwordAccepted: false });
       });
     return () => {
       active = false;
@@ -847,15 +916,16 @@ function App() {
     };
   }, []);
 
-  if (authenticated === null) {
+  if (session === null) {
     return <main className="login-page"><div className="state-banner">Проверяю сессию…</div></main>;
   }
-  if (!authenticated) return <LoginScreen onAuthenticated={() => setAuthenticated(true)} />;
+  if (!session.passwordAccepted) return <PasswordLoginScreen onAccepted={setSession} />;
+  if (!session.authenticated) return <XLoginScreen />;
   return <Dashboard onLogout={async () => {
     try {
-      await logout();
+      setSession(await logout());
     } finally {
-      setAuthenticated(false);
+      setSession({ authenticated: false, passwordAccepted: false });
     }
   }} />;
 }

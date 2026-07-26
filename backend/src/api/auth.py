@@ -1,4 +1,4 @@
-"""Password authentication for the dashboard API."""
+"""Password-gate sessions for the dashboard."""
 
 from __future__ import annotations
 
@@ -8,11 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 
 class DashboardAuth:
-    """Keeps short-lived dashboard sessions in memory.
-
-    The configured password is never stored in a browser or returned by the
-    API. Restarting the API deliberately invalidates every existing session.
-    """
+    """Keep short-lived password-gate sessions in memory."""
 
     def __init__(self) -> None:
         self._sessions: dict[str, datetime] = {}

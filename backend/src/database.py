@@ -25,6 +25,10 @@ STATE_TABLES = frozenset(
         "pipeline_runs",
         "pipeline_agent_configs",
         "trend_reports",
+        "users",
+        "auth_sessions",
+        "oauth_transactions",
+        "x_accounts",
     }
 )
 
@@ -52,7 +56,9 @@ class PostgresStore:
                     created_at TIMESTAMPTZ,
                     updated_at TIMESTAMPTZ,
                     status TEXT NOT NULL,
-                    scheduled_for TIMESTAMPTZ
+                    scheduled_for TIMESTAMPTZ,
+                    user_id TEXT,
+                    x_account_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS queue_items_created_at_idx ON queue_items (created_at DESC);
                 CREATE INDEX IF NOT EXISTS queue_items_due_idx ON queue_items (status, scheduled_for);
@@ -63,10 +69,21 @@ class PostgresStore:
                     payload JSONB NOT NULL,
                     started_at TIMESTAMPTZ,
                     status TEXT NOT NULL,
-                    mode TEXT NOT NULL
+                    mode TEXT NOT NULL,
+                    user_id TEXT,
+                    x_account_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS runs_queue_item_idx ON runs (queue_item_id, started_at DESC);
                 CREATE INDEX IF NOT EXISTS runs_publish_idx ON runs (mode, status, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                CREATE UNIQUE INDEX IF NOT EXISTS users_x_user_id_idx ON users ((payload->>'xUserId'));
+                CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                CREATE INDEX IF NOT EXISTS auth_sessions_token_hash_idx ON auth_sessions ((payload->>'tokenHash'));
+                CREATE TABLE IF NOT EXISTS oauth_transactions (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                CREATE INDEX IF NOT EXISTS oauth_transactions_state_hash_idx ON oauth_transactions ((payload->>'stateHash'));
+                CREATE TABLE IF NOT EXISTS x_accounts (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                CREATE UNIQUE INDEX IF NOT EXISTS x_accounts_x_user_id_active_idx ON x_accounts ((payload->>'xUserId')) WHERE (payload->>'status') = 'active';
 
                 CREATE TABLE IF NOT EXISTS agent_events (
                     id TEXT PRIMARY KEY,
@@ -123,6 +140,12 @@ class PostgresStore:
                 DROP TABLE IF EXISTS legacy_imports;
                 """
             )
+            cursor.execute("ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS user_id TEXT")
+            cursor.execute("ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS x_account_id TEXT")
+            cursor.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS user_id TEXT")
+            cursor.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS x_account_id TEXT")
+            cursor.execute("CREATE INDEX IF NOT EXISTS queue_items_user_idx ON queue_items (user_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS runs_user_idx ON runs (user_id, started_at DESC)")
             cursor.execute(
                 "INSERT INTO schema_migrations (version) VALUES ('001_postgresql_state') ON CONFLICT DO NOTHING"
             )
@@ -150,48 +173,86 @@ class PostgresStore:
                 """
             )
 
+    def migrate_legacy_owner(self, x_user_id: str | None) -> None:
+        """Assign pre-OAuth queue and run rows to the explicitly configured owner."""
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT 1 FROM queue_items WHERE user_id IS NULL) OR EXISTS (SELECT 1 FROM runs WHERE user_id IS NULL) AS has_legacy")
+            if not cursor.fetchone()["has_legacy"]:
+                return
+            if not x_user_id:
+                raise RuntimeError("LEGACY_OWNER_X_USER_ID is required before migrating shared legacy data.")
+            user_id = f"user-{x_user_id}"
+            cursor.execute(
+                "INSERT INTO users (id, payload) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+                (user_id, Jsonb({"id": user_id, "xUserId": x_user_id, "username": "legacy-owner", "name": "Legacy owner"})),
+            )
+            cursor.execute("UPDATE queue_items SET user_id = %s, payload = payload || jsonb_build_object('userId', %s) WHERE user_id IS NULL", (user_id, user_id))
+            cursor.execute("UPDATE runs SET user_id = %s, payload = payload || jsonb_build_object('userId', %s) WHERE user_id IS NULL", (user_id, user_id))
+
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO queue_items (id, payload, created_at, updated_at, status, scheduled_for)
-                VALUES (%(id)s, %(payload)s, %(created)s, %(updated)s, %(status)s, %(scheduled)s)
+                INSERT INTO queue_items (id, payload, created_at, updated_at, status, scheduled_for, user_id, x_account_id)
+                VALUES (%(id)s, %(payload)s, %(created)s, %(updated)s, %(status)s, %(scheduled)s, %(user_id)s, %(x_account_id)s)
                 ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at,
-                    status = EXCLUDED.status, scheduled_for = EXCLUDED.scheduled_for
+                    status = EXCLUDED.status, scheduled_for = EXCLUDED.scheduled_for, user_id = EXCLUDED.user_id, x_account_id = EXCLUDED.x_account_id
                 """,
                 self._queue_params(payload),
             )
 
-    def queue_items(self, limit: int, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT COUNT(*) AS total FROM queue_items")
+            where = " WHERE user_id = %s" if user_id else ""
+            params: list[Any] = [user_id] if user_id else []
+            cursor.execute(f"SELECT COUNT(*) AS total FROM queue_items{where}", params)
             total = int(cursor.fetchone()["total"])
             cursor.execute(
-                "SELECT payload FROM queue_items ORDER BY created_at DESC NULLS LAST, id DESC LIMIT %s OFFSET %s",
-                (limit, offset),
+                f"SELECT payload FROM queue_items{where} ORDER BY created_at DESC NULLS LAST, id DESC LIMIT %s OFFSET %s",
+                (*params, limit, offset),
             )
             return [row["payload"] for row in cursor.fetchall()], total
 
-    def queue_item(self, item_id: str) -> dict[str, Any] | None:
-        return self.get("queue_items", item_id)
+    def queue_item(self, item_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+        if not user_id:
+            return self.get("queue_items", item_id)
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT payload FROM queue_items WHERE id = %s AND user_id = %s", (item_id, user_id))
+            row = cursor.fetchone()
+            return row["payload"] if row else None
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
-                """INSERT INTO runs (id, queue_item_id, payload, started_at, status, mode)
-                VALUES (%(id)s, %(queue_item_id)s, %(payload)s, %(started_at)s, %(status)s, %(mode)s)
+                """INSERT INTO runs (id, queue_item_id, payload, started_at, status, mode, user_id, x_account_id)
+                VALUES (%(id)s, %(queue_item_id)s, %(payload)s, %(started_at)s, %(status)s, %(mode)s, %(user_id)s, %(x_account_id)s)
                 ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, status = EXCLUDED.status""",
                 {
                     "id": payload["id"], "queue_item_id": payload.get("queueItemId"), "payload": Jsonb(payload),
                     "started_at": payload.get("startedAt"), "status": payload["status"], "mode": payload["mode"],
+                    "user_id": payload.get("userId"), "x_account_id": payload.get("xAccountId"),
                 },
             )
 
-    def runs(self, limit: int | None = None) -> list[dict[str, Any]]:
-        return self.list("runs", limit=limit, order_by="started_at DESC NULLS LAST, id DESC")
+    def runs(self, limit: int | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            query = "SELECT payload FROM runs"
+            params: list[Any] = []
+            if user_id:
+                query += " WHERE user_id = %s"
+                params.append(user_id)
+            query += " ORDER BY started_at DESC NULLS LAST, id DESC"
+            if limit is not None:
+                query += " LIMIT %s"
+                params.append(limit)
+            cursor.execute(query, params)
+            return [row["payload"] for row in cursor.fetchall()]
 
     def claim_publish_lock(self) -> bool:
         self.ensure_schema()
@@ -274,6 +335,7 @@ class PostgresStore:
         return {
             "id": payload["id"], "payload": Jsonb(payload), "created": payload.get("createdAt"),
             "updated": payload.get("updatedAt"), "status": payload["status"], "scheduled": payload.get("scheduledFor"),
+            "user_id": payload.get("userId"), "x_account_id": payload.get("xAccountId"),
         }
 
     @staticmethod

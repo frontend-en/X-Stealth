@@ -81,6 +81,6 @@ class AgentPolicy:
             actions.append("Set DRY_RUN=false.")
         if not self.settings.posting_enabled:
             actions.append("Set POSTING_ENABLED=true.")
-        if not self.settings.auth_state_path.exists():
-            actions.append("Create backend auth state for an owned account.")
+        if not self.settings.x_oauth_client_id:
+            actions.append("Configure X OAuth on the server.")
         return actions

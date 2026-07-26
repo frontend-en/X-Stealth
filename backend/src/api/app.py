@@ -7,10 +7,11 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from src.api.auth import DashboardAuth
 from src.api.errors import api_error
+from src.api.oauth_redirects import frontend_redirect_url, oauth_error_redirect_url
 from src.api.schemas import (
     AgentCapabilities,
     AgentDraftResponse,
@@ -50,6 +51,8 @@ from src.api.schemas import (
     TrendReport,
     TrendReportListResponse,
     TrendRadarRunRequest,
+    UserProfile,
+    XAccountResponse,
 )
 from src.agent.harness import AgentHarness
 from src.agent.pipeline import PipelineOrchestrator
@@ -63,6 +66,7 @@ from src.services.queue_service import QueueService, validate_post_text
 from src.services.run_service import RunService
 from src.services.settings_service import get_public_settings
 from src.services.trend_radar import TrendRadarService
+from src.services.x_oauth import XOAuthConfigurationError, XOAuthError, XOAuthService
 
 
 def _cors_origins() -> list[str]:
@@ -76,24 +80,25 @@ def _cors_origins() -> list[str]:
 
 
 app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0")
-app.state.dashboard_auth = DashboardAuth()
-
 AUTH_COOKIE_NAME = "x_autoposter_session"
-PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session"})
+PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
+app.state.dashboard_auth = DashboardAuth()
+PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session", "/api/v1/auth/x/callback"})
+PASSWORD_GATED_API_PATHS = frozenset({"/api/v1/auth/logout", "/api/v1/auth/x/login"})
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins(),
     allow_origin_regex=r"http://(127\.0\.0\.1|localhost):\d+",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
 
 @app.middleware("http")
 async def require_dashboard_session(request: Request, call_next):
-    """Fail closed for every dashboard endpoint except the login probe."""
+    """Require the password gate and an X OAuth session for dashboard APIs."""
     if (
         request.method == "OPTIONS"
         or not request.url.path.startswith("/api/v1/")
@@ -101,8 +106,26 @@ async def require_dashboard_session(request: Request, call_next):
     ):
         return await call_next(request)
 
-    auth: DashboardAuth = app.state.dashboard_auth
-    if auth.is_valid_session(request.cookies.get(AUTH_COOKIE_NAME)):
+    dashboard_auth: DashboardAuth = app.state.dashboard_auth
+    if not dashboard_auth.is_valid_session(request.cookies.get(PASSWORD_GATE_COOKIE_NAME)):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": {"error": {"code": "PASSWORD_AUTH_REQUIRED", "message": "Dashboard password authentication is required.", "details": {}}}},
+        )
+
+    if request.url.path in PASSWORD_GATED_API_PATHS:
+        return await call_next(request)
+
+    settings = load_settings()
+    store = getattr(app.state, "store", None)
+    if store is None:
+        store = PostgresStore(settings.database_url)
+        store.ensure_schema()
+        store.migrate_legacy_owner(settings.legacy_owner_x_user_id)
+        app.state.store = store
+    user = XOAuthService(settings, store).session_user(request.cookies.get(AUTH_COOKIE_NAME))
+    if user:
+        request.state.current_user = user
         return await call_next(request)
 
     return JSONResponse(
@@ -121,20 +144,40 @@ def get_dashboard_auth() -> DashboardAuth:
     return app.state.dashboard_auth
 
 
+def has_password_session(request: Request, auth: DashboardAuth) -> bool:
+    return auth.is_valid_session(request.cookies.get(PASSWORD_GATE_COOKIE_NAME))
+
+
+def require_password_session(request: Request, auth: DashboardAuth) -> None:
+    if not has_password_session(request, auth):
+        raise api_error(401, "PASSWORD_AUTH_REQUIRED", "Dashboard password authentication is required.")
+
+
 def get_store(settings: Annotated[Settings, Depends(get_settings)]) -> PostgresStore:
     if not hasattr(app.state, "store"):
         store = PostgresStore(settings.database_url)
         store.ensure_schema()
-        queue = QueueService(store)
-        run_service = RunService(settings, queue, ArtifactService(settings), store=store)
         app.state.store = store
     return app.state.store
 
 
-def get_queue_service(
+def get_current_user(request: Request) -> dict:
+    user = getattr(request.state, "current_user", None)
+    if not user:
+        raise api_error(401, "AUTH_REQUIRED", "Authentication is required.")
+    return user
+
+
+def get_oauth_service(
     settings: Annotated[Settings, Depends(get_settings)], store: Annotated[PostgresStore, Depends(get_store)]
+) -> XOAuthService:
+    return XOAuthService(settings, store)
+
+
+def get_queue_service(
+    store: Annotated[PostgresStore, Depends(get_store)], user: Annotated[dict, Depends(get_current_user)]
 ) -> QueueService:
-    return QueueService(store)
+    return QueueService(store, user_id=user["id"])
 
 
 def get_artifact_service(settings: Annotated[Settings, Depends(get_settings)]) -> ArtifactService:
@@ -156,10 +199,9 @@ def get_run_service(
     queue_service: Annotated[QueueService, Depends(get_queue_service)],
     artifact_service: Annotated[ArtifactService, Depends(get_artifact_service)],
     store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> RunService:
-    if not hasattr(app.state, "run_service"):
-        app.state.run_service = RunService(settings, queue_service, artifact_service, store=store)
-    return app.state.run_service
+    return RunService(settings, queue_service, artifact_service, store=store, user_id=user["id"], oauth=XOAuthService(settings, store))
 
 
 def get_agent_harness(
@@ -235,10 +277,9 @@ def login(
         raise api_error(503, "AUTH_NOT_CONFIGURED", "DASHBOARD_PASSWORD is not configured.")
     if not auth.password_matches(request.password, settings.dashboard_password):
         raise api_error(401, "INVALID_PASSWORD", "The password is incorrect.")
-
-    response = JSONResponse(content=AuthSessionResponse(authenticated=True).model_dump())
+    response = JSONResponse(content=AuthSessionResponse(authenticated=False, passwordAccepted=True).model_dump())
     response.set_cookie(
-        key=AUTH_COOKIE_NAME,
+        key=PASSWORD_GATE_COOKIE_NAME,
         value=auth.create_session(settings.auth_session_ttl_minutes),
         max_age=settings.auth_session_ttl_minutes * 60,
         httponly=True,
@@ -249,17 +290,110 @@ def login(
     return response
 
 
+@app.get("/api/v1/auth/x/login")
+def login_with_x(
+    request: Request,
+    auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+) -> RedirectResponse:
+    require_password_session(request, auth)
+    try:
+        return RedirectResponse(oauth.start_login(), status_code=302)
+    except XOAuthConfigurationError as exc:
+        raise api_error(503, "X_OAUTH_NOT_CONFIGURED", str(exc)) from exc
+
+
+@app.get("/api/v1/auth/x/callback")
+def x_oauth_callback(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+    state: str | None = None,
+    code: str | None = None,
+    error: str | None = None,
+) -> Response:
+    if not has_password_session(request, auth):
+        return RedirectResponse(
+            url=oauth_error_redirect_url(settings.frontend_base_url, "Dashboard password session has expired."),
+            status_code=302,
+        )
+    try:
+        _, session_token = oauth.complete(state=state, code=code, error=error)
+    except XOAuthError as exc:
+        return RedirectResponse(
+            url=oauth_error_redirect_url(settings.frontend_base_url, str(exc)),
+            status_code=302,
+        )
+    response = RedirectResponse(url=frontend_redirect_url(settings.frontend_base_url, "oauth=connected"), status_code=302)
+    if session_token:
+        response.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=session_token,
+            max_age=settings.auth_session_ttl_minutes * 60,
+            httponly=True,
+            secure=settings.auth_cookie_secure,
+            samesite="lax",
+            path="/",
+        )
+    return response
+
+
 @app.get("/api/v1/auth/session", response_model=AuthSessionResponse)
-def auth_session(request: Request, auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)]) -> AuthSessionResponse:
-    return AuthSessionResponse(authenticated=auth.is_valid_session(request.cookies.get(AUTH_COOKIE_NAME)))
+def auth_session(
+    request: Request,
+    auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+) -> AuthSessionResponse:
+    if not has_password_session(request, auth):
+        return AuthSessionResponse(authenticated=False, passwordAccepted=False)
+    user = oauth.session_user(request.cookies.get(AUTH_COOKIE_NAME))
+    return AuthSessionResponse(authenticated=bool(user), passwordAccepted=True, user=UserProfile(**user) if user else None)
 
 
 @app.post("/api/v1/auth/logout", response_model=AuthSessionResponse)
-def logout(request: Request, auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)]) -> Response:
-    auth.revoke_session(request.cookies.get(AUTH_COOKIE_NAME))
-    response = JSONResponse(content=AuthSessionResponse(authenticated=False).model_dump())
+def logout(
+    request: Request,
+    auth: Annotated[DashboardAuth, Depends(get_dashboard_auth)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+) -> Response:
+    require_password_session(request, auth)
+    oauth.revoke_session(request.cookies.get(AUTH_COOKIE_NAME))
+    auth.revoke_session(request.cookies.get(PASSWORD_GATE_COOKIE_NAME))
+    response = JSONResponse(content=AuthSessionResponse(authenticated=False, passwordAccepted=False).model_dump())
     response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    response.delete_cookie(key=PASSWORD_GATE_COOKIE_NAME, path="/")
     return response
+
+
+@app.get("/api/v1/x-accounts", response_model=list[XAccountResponse])
+def list_x_accounts(
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)], user: Annotated[dict, Depends(get_current_user)]
+) -> list[XAccountResponse]:
+    return [XAccountResponse(**account) for account in oauth.list_accounts(user["id"])]
+
+
+@app.get("/api/v1/x-accounts/connect")
+def connect_x_account(
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)], user: Annotated[dict, Depends(get_current_user)]
+) -> RedirectResponse:
+    try:
+        return RedirectResponse(oauth.start_connect(user["id"]), status_code=302)
+    except XOAuthConfigurationError as exc:
+        raise api_error(503, "X_OAUTH_NOT_CONFIGURED", str(exc)) from exc
+
+
+@app.delete("/api/v1/x-accounts/{account_id}", status_code=204)
+def disconnect_x_account(
+    account_id: str,
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+    user: Annotated[dict, Depends(get_current_user)],
+) -> Response:
+    try:
+        oauth.disconnect(user["id"], account_id)
+    except XOAuthError as exc:
+        raise api_error(404, "X_ACCOUNT_NOT_FOUND", str(exc)) from exc
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/settings")
@@ -311,7 +445,11 @@ def validate_queue_item(request: ValidatePostRequest) -> ValidationResult:
 def create_queue_item(
     request: CreateQueueItemRequest,
     queue_service: Annotated[QueueService, Depends(get_queue_service)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> CreateQueueItemResponse:
+    if request.xAccountId and not oauth.account_for_user(user["id"], request.xAccountId):
+        raise api_error(404, "X_ACCOUNT_NOT_FOUND", "Selected X account was not found.")
     item = queue_service.create_item(
         request.text,
         source="api",
@@ -322,6 +460,7 @@ def create_queue_item(
         utm_campaign=request.utmCampaign,
         utm_content=request.utmContent,
         notes=request.notes,
+        x_account_id=request.xAccountId,
     )
     return CreateQueueItemResponse(id=item.id, status=item.status)
 
@@ -333,7 +472,11 @@ def update_queue_item(
     queue_service: Annotated[QueueService, Depends(get_queue_service)],
     run_service: Annotated[RunService, Depends(get_run_service)],
     quality_service: Annotated[QualityService, Depends(get_quality_service)],
+    oauth: Annotated[XOAuthService, Depends(get_oauth_service)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> QueueItemDetail:
+    if request.xAccountId and not oauth.account_for_user(user["id"], request.xAccountId):
+        raise api_error(404, "X_ACCOUNT_NOT_FOUND", "Selected X account was not found.")
     item = queue_service.update_item(
         item_id,
         text=request.text,
@@ -344,6 +487,7 @@ def update_queue_item(
         utm_content=request.utmContent,
         notes=request.notes,
         scheduled_for=request.scheduledFor,
+        x_account_id=request.xAccountId,
     )
     if item is None:
         raise api_error(404, "NOT_FOUND", "Queue item was not found.", {"itemId": item_id})
