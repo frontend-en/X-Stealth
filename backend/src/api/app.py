@@ -216,11 +216,10 @@ def get_agent_harness(
 
 def get_pipeline_orchestrator(
     settings: Annotated[Settings, Depends(get_settings)],
-    queue_service: Annotated[QueueService, Depends(get_queue_service)],
     store: Annotated[PostgresStore, Depends(get_store)],
 ) -> PipelineOrchestrator:
     if not hasattr(app.state, "pipeline_orchestrator"):
-        app.state.pipeline_orchestrator = PipelineOrchestrator(settings, queue_service, store=store)
+        app.state.pipeline_orchestrator = PipelineOrchestrator(settings, store=store)
     return app.state.pipeline_orchestrator
 
 
@@ -788,11 +787,13 @@ def create_pipeline_draft(
     run_id: str,
     request: CreatePipelineDraftRequest,
     orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
 ) -> CreatePipelineDraftResponse:
     try:
         item = orchestrator.create_draft(
             run_id,
             request.candidateId,
+            queue_service=queue_service,
             pillar=request.pillar,
             cta_type=request.ctaType,
             target_url=request.targetUrl,

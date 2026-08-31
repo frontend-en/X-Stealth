@@ -600,7 +600,7 @@ function Dashboard({ onLogout }) {
       </aside>
 
       {view === "studio" ? (
-        <section className="content"><AiStudio sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { openDashboard(); refresh().catch((err) => setError(err.message)); }} /></section>
+        <section className="content"><AiStudio sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { window.history.pushState(null, "", "/#queue"); setPendingSection("queue"); setRoute({ view: "dashboard", sessionNumber: null }); refresh().catch((err) => setError(err.message)); }} /></section>
       ) : view === "trend" ? (
         <section className="content"><TrendRadar /></section>
       ) : (

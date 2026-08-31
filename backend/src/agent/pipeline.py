@@ -454,9 +454,8 @@ class PipelineStore:
 class PipelineOrchestrator:
     """Runs drafting stages and deliberately has no publishing dependency."""
 
-    def __init__(self, settings: Settings, queue_service: QueueService, store: PostgresStore, client: OpenAIStageClient | None = None) -> None:
+    def __init__(self, settings: Settings, store: PostgresStore, client: OpenAIStageClient | None = None) -> None:
         self.settings = settings
-        self.queue_service = queue_service
         self.store = PipelineStore(store)
         self.client = client or OpenAIStageClient(settings)
         self.trend_reports = TrendReportStore(store)
@@ -603,14 +602,14 @@ class PipelineOrchestrator:
         self.tasks[run.id] = asyncio.create_task(self._execute(run.id, message.content, failed_index))
         return run
 
-    def create_draft(self, run_id: str, candidate_id: str, **metadata: Any):
+    def create_draft(self, run_id: str, candidate_id: str, *, queue_service: QueueService, **metadata: Any):
         run = self.get_run(run_id)
         if run is None or run.status != "completed":
             raise ValueError("Only a completed pipeline can create a draft.")
         candidate = next((item for item in run.candidates if item.id == candidate_id), None)
         if candidate is None:
             raise ValueError("Candidate was not found.")
-        return self.queue_service.create_item(
+        return queue_service.create_item(
             candidate.text,
             source=f"ai_studio:{run.id}",
             pillar=metadata.get("pillar") or "mini_guides",
