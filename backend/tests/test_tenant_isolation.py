@@ -194,8 +194,8 @@ class TenantIsolationTests(unittest.TestCase):
         conversation_b = self._create_conversation(self.user_b_headers, "User B conversation")
         pipeline_run_a = self._start_pipeline(self.user_a_headers, conversation_a)
         pipeline_run_b = self._start_pipeline(self.user_b_headers, conversation_b)
-        self._save_trend_report("trend-b", "2026-08-31", "user-b")
-        self._save_trend_report("trend-a", "2026-08-30", "user-a")
+        self._save_trend_report("trend-b", "2026-08-31", "user-b", datetime(2026, 8, 31, 10, tzinfo=timezone.utc))
+        self._save_trend_report("trend-a", "2026-08-30", "user-a", datetime(2026, 9, 1, 10, tzinfo=timezone.utc))
         (self.settings.traces_dir / "user-a-proof.zip").write_bytes(b"safe test artifact")
         (self.settings.traces_dir / "user-b-proof.zip").write_bytes(b"safe test artifact")
 
@@ -238,15 +238,14 @@ class TenantIsolationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json()["pipelineRunId"]
 
-    def _save_trend_report(self, report_id: str, report_date: str, user_id: str) -> None:
-        now = datetime.now(timezone.utc)
+    def _save_trend_report(self, report_id: str, report_date: str, user_id: str, created_at: datetime) -> None:
         report = TrendReport(
             id=report_id,
             reportDate=report_date,
             status="completed",
             topic=f"Trend owned by {user_id}",
-            createdAt=now,
-            updatedAt=now,
+            createdAt=created_at,
+            updatedAt=created_at,
         )
         self.store.upsert(
             "trend_reports",
