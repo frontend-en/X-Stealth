@@ -582,6 +582,19 @@ class TenantIsolationTests(unittest.TestCase):
                 self.assertTrue(any(cookie.startswith(f"{cookie_name}=") and "Max-Age=0" in cookie for cookie in expired_cookies))
         self.assertEqual(self.client.get("/api/v1/auth/session", headers=self.user_a_headers).json(), {"authenticated": False, "passwordAccepted": False, "user": None})
         self.assertEqual(self.client.get("/api/v1/queue", headers=self.user_a_headers).status_code, 401)
+        stale_oauth_cookie = next(
+            cookie for cookie in self.user_a_headers["Cookie"].split("; ")
+            if cookie.startswith(f"{AUTH_COOKIE_NAME}=")
+        )
+        fresh_gate = self.dashboard_auth.create_session(ttl_minutes=5)
+        stale_oauth_with_fresh_gate = {
+            "Cookie": f"{PASSWORD_GATE_COOKIE_NAME}={fresh_gate}; {stale_oauth_cookie}"
+        }
+        self.assertEqual(
+            self.client.get("/api/v1/auth/session", headers=stale_oauth_with_fresh_gate).json(),
+            {"authenticated": False, "passwordAccepted": True, "user": None},
+        )
+        self.assertEqual(self.client.get("/api/v1/queue", headers=stale_oauth_with_fresh_gate).status_code, 401)
 
         for path in ("/api/v1/queue", "/api/v1/runs", "/api/v1/conversations", "/api/v1/trend-radar"):
             with self.subTest(owner_b_list=path):
