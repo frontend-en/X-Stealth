@@ -85,7 +85,6 @@ class TenantIsolationTests(unittest.TestCase):
         runs = self.client.get("/api/v1/runs", headers=self.user_b_headers)
         conversations = self.client.get("/api/v1/conversations", headers=self.user_b_headers)
         trends = self.client.get("/api/v1/trend-radar", headers=self.user_b_headers)
-        latest_trend = self.client.get("/api/v1/trend-radar/latest", headers=self.user_b_headers)
         artifacts = self.client.get("/api/v1/artifacts", headers=self.user_b_headers)
         funnel = self.client.get("/api/v1/funnel/export.csv", headers=self.user_b_headers)
 
@@ -94,7 +93,6 @@ class TenantIsolationTests(unittest.TestCase):
         self.assertEqual(runs.status_code, 200)
         self.assertEqual(conversations.status_code, 200)
         self.assertEqual(trends.status_code, 200)
-        self.assertEqual(latest_trend.status_code, 200)
         self.assertEqual(artifacts.status_code, 200)
         self.assertEqual(funnel.status_code, 200)
 
@@ -112,8 +110,6 @@ class TenantIsolationTests(unittest.TestCase):
         with self.subTest("trend_reports"):
             self.assertEqual([item["id"] for item in trends.json()["items"]], [resources["trend_b"]])
             self.assertEqual(trends.json()["total"], 1)
-        with self.subTest("latest_trend_report"):
-            self.assertEqual(latest_trend.json()["id"], resources["trend_b"])
         with self.subTest("artifacts"):
             self.assertEqual([item["id"] for item in artifacts.json()["items"]], [resources["artifact_b"]])
         with self.subTest("funnel_events"):
@@ -146,10 +142,11 @@ class TenantIsolationTests(unittest.TestCase):
         with self.subTest("delete"):
             self.assertEqual(delete.status_code, 404)
 
-    def test_user_b_cannot_access_user_a_pipeline_run(self) -> None:
+    def test_user_b_cannot_access_user_a_pipeline_run_after_creating_own_pipeline_run(self) -> None:
         resources = self._create_resources_for_both_users()
         run_id = resources["pipeline_run_a"]
 
+        owner_read = self.client.get(f"/api/v1/pipeline-runs/{resources['pipeline_run_b']}", headers=self.user_b_headers)
         read = self.client.get(f"/api/v1/pipeline-runs/{run_id}", headers=self.user_b_headers)
         retry = self.client.post(f"/api/v1/pipeline-runs/{run_id}/retry", headers=self.user_b_headers)
         events = self.client.get(f"/api/v1/pipeline-runs/{run_id}/events", headers=self.user_b_headers)
@@ -159,9 +156,22 @@ class TenantIsolationTests(unittest.TestCase):
             headers=self.user_b_headers,
         )
 
+        self.assertEqual(owner_read.status_code, 200)
         for action, response in (("read", read), ("retry", retry), ("events", events), ("create_draft", draft)):
             with self.subTest(action=action):
                 self.assertEqual(response.status_code, 404)
+
+    def test_user_b_latest_trend_read_does_not_return_user_a_report(self) -> None:
+        """`/latest` is the only existing report-detail route; it has no report-ID endpoint."""
+        resources = self._create_resources_for_both_users()
+
+        owner_read = self.client.get("/api/v1/trend-radar/latest", headers=self.user_a_headers)
+        foreign_read = self.client.get("/api/v1/trend-radar/latest", headers=self.user_b_headers)
+
+        self.assertEqual(owner_read.status_code, 200)
+        self.assertEqual(owner_read.json()["id"], resources["trend_a"])
+        self.assertEqual(foreign_read.status_code, 200)
+        self.assertEqual(foreign_read.json()["id"], resources["trend_b"])
 
     def test_user_b_cannot_download_user_a_artifact(self) -> None:
         resources = self._create_resources_for_both_users()
@@ -183,6 +193,7 @@ class TenantIsolationTests(unittest.TestCase):
         conversation_a = self._create_conversation(self.user_a_headers, "User A conversation")
         conversation_b = self._create_conversation(self.user_b_headers, "User B conversation")
         pipeline_run_a = self._start_pipeline(self.user_a_headers, conversation_a)
+        pipeline_run_b = self._start_pipeline(self.user_b_headers, conversation_b)
         self._save_trend_report("trend-b", "2026-08-31", "user-b")
         self._save_trend_report("trend-a", "2026-08-30", "user-a")
         (self.settings.traces_dir / "user-a-proof.zip").write_bytes(b"safe test artifact")
@@ -196,6 +207,8 @@ class TenantIsolationTests(unittest.TestCase):
             "conversation_a": conversation_a,
             "conversation_b": conversation_b,
             "pipeline_run_a": pipeline_run_a,
+            "pipeline_run_b": pipeline_run_b,
+            "trend_a": "trend-a",
             "trend_b": "trend-b",
             "artifact_a": "trace-user-a-proof__zip",
             "artifact_b": "trace-user-b-proof__zip",
