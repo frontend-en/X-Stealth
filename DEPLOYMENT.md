@@ -71,6 +71,70 @@ failed publish runs.
 For a public deployment, terminate TLS in a reverse proxy in front of the
 dashboard and expose only ports 80/443. Do not expose `API_PORT` publicly.
 
+## Tenant-ownership migration
+
+The deployment must assign a real X identity to every pre-existing business
+row before the API or scheduler is allowed to start. If the database contains
+legacy rows with a missing or blank `user_id`, set
+`LEGACY_OWNER_X_USER_ID` in `.env.prod` to the one existing owner's X user ID.
+This setting is mandatory for that migration; never leave it blank, and never
+use it to make legacy data shared between dashboard users. A database without
+legacy ownerless rows does not need the setting.
+
+Perform the migration in this order:
+
+1. Take a PostgreSQL backup while the database container is running, then stop
+   the Compose stack. For example:
+
+   ```sh
+   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres \
+     pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" > before-tenant-ownership.sql
+   ```
+
+2. Verify the backup is non-empty and keep it outside the deployment host.
+3. Set `LEGACY_OWNER_X_USER_ID` to the explicit legacy owner's X user ID in
+   `.env.prod`, then start the API once. Startup applies the migration
+   atomically before it serves requests; do not run multiple application
+   instances for this first startup.
+4. Run the ownership checks below. Only after they return zero ownerless rows
+   should the scheduler be started. Retain the explicit setting until the
+   checks and rollback window are complete.
+
+Run this query in PostgreSQL after migration. Every value in `ownerless_rows`
+must be `0`:
+
+```sql
+SELECT 'queue_items' AS table_name, COUNT(*) AS ownerless_rows FROM queue_items WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'runs', COUNT(*) FROM runs WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'agent_events', COUNT(*) FROM agent_events WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'funnel_events', COUNT(*) FROM funnel_events WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'conversations', COUNT(*) FROM conversations WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'chat_messages', COUNT(*) FROM chat_messages WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'pipeline_runs', COUNT(*) FROM pipeline_runs WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'pipeline_agent_configs', COUNT(*) FROM pipeline_agent_configs WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'trend_reports', COUNT(*) FROM trend_reports WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'artifact_records', COUNT(*) FROM artifact_records WHERE user_id IS NULL OR btrim(user_id) = ''
+UNION ALL SELECT 'x_accounts', COUNT(*) FROM x_accounts WHERE user_id IS NULL OR btrim(user_id) = '';
+```
+
+## Safe tenant smoke test
+
+Keep `DRY_RUN=true`, `POSTING_ENABLED=false`, and `HEADLESS=true` during this
+check. Use two controlled X identities and do not publish to X:
+
+1. Sign in as A; create an AI Studio conversation, a queue draft, a dry run,
+   and a Trend Radar report. Save their IDs.
+2. Log out completely. Confirm the dashboard remounts before another user
+   signs in; AI Studio closes its active event stream on unmount.
+3. Sign in as B. Lists must be empty (or contain only B's existing data), and
+   direct requests to A's queue, run, and conversation IDs must return `404`.
+4. Create B data, log out, and sign in as A again. A must recover only A's
+   original records and never see B's records.
+
+The backend authorization checks, rather than frontend filtering, enforce
+this boundary. The automated TestClient smoke covers the same A → logout → B
+→ A flow for each build.
+
 ## Updating
 
 ```sh

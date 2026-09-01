@@ -39,6 +39,9 @@ class InMemoryStore:
 
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
         self._require_user_id(payload.get("userId"))
+        existing = self.tables["queue_items"].get(payload["id"])
+        if existing and existing.get("userId") != payload.get("userId"):
+            return
         self.tables["queue_items"][payload["id"]] = payload
 
     def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
@@ -65,6 +68,9 @@ class InMemoryStore:
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         self._require_user_id(payload.get("userId"))
+        existing = self.tables["runs"].get(payload["id"])
+        if existing and existing.get("userId") != payload.get("userId"):
+            return
         self.tables["runs"][payload["id"]] = payload
 
     def runs(self, limit: int | None = None, user_id: str | None = None) -> list[dict[str, Any]]:

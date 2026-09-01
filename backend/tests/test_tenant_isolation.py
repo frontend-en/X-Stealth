@@ -28,7 +28,7 @@ from src.api.app import (  # noqa: E402
     get_trend_radar_service,
 )
 from src.api.auth import DashboardAuth  # noqa: E402
-from src.api.schemas import PostCandidate, TrendReport  # noqa: E402
+from src.api.schemas import PostCandidate, QueueItem, RunRecord, TrendReport  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.database import PostgresStore  # noqa: E402
 from src.services.artifact_service import ArtifactService  # noqa: E402
@@ -442,6 +442,28 @@ class FakeStageClient:
         return StageResult(summary=f"{stage_id} complete", candidates=candidates)
 
 
+class SafeTrendResearchClient:
+    """Deterministic Trend Radar substitute for the no-network tenant smoke."""
+
+    async def discover(self, *_args, **_kwargs) -> dict:
+        return {"candidates": [{"topic": "Safe tenant smoke trend"}]}
+
+    async def synthesize(self, *_args, **_kwargs) -> dict:
+        return {
+            "topic": "Safe tenant smoke trend",
+            "summary": "A deterministic trend report used only to verify owner isolation.",
+            "sources": [
+                {"title": "Reddit source", "url": "https://www.reddit.com/r/example/comments/smoke"},
+                {"title": "Web source", "url": "https://example.com/tenant-smoke"},
+            ],
+        }
+
+
+class SafeTrendXClient:
+    async def collect(self, *_args, **_kwargs) -> list[dict]:
+        return []
+
+
 class TenantIsolationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -537,6 +559,58 @@ class TenantIsolationTests(unittest.TestCase):
         self.assertEqual(owner_b.status_code, 200)
         self.assertNotEqual(owner_a.json()["id"], owner_b.json()["id"])
 
+    def test_safe_oauth_session_smoke_preserves_each_owner_data_after_logout_and_relogin(self) -> None:
+        """Exercise the production login boundary without any real X publish or network call."""
+        self.assertTrue(self.settings.dry_run)
+        self.assertFalse(self.settings.posting_enabled)
+
+        conversation_a = self._create_conversation(self.user_a_headers, "Owner A smoke conversation")
+        queue_a = self._create_queue_item(self.user_a_headers, "Owner A smoke draft.")
+        run_a = self._start_dry_run(self.user_a_headers, queue_a)
+        app.state.trend_radar_services["user-a"] = TrendRadarService(
+            self.settings,
+            self.store,
+            "user-a",
+            researcher=SafeTrendResearchClient(),
+            x_client=SafeTrendXClient(),
+        )
+        trend_a = self.client.post("/api/v1/trend-radar/run", headers=self.user_a_headers)
+        self.assertEqual(trend_a.status_code, 200)
+        trend_a_id = trend_a.json()["id"]
+
+        logout = self.client.post("/api/v1/auth/logout", headers=self.user_a_headers)
+        self.assertEqual(logout.status_code, 200)
+        self.assertFalse(logout.json()["authenticated"])
+
+        for path in ("/api/v1/queue", "/api/v1/runs", "/api/v1/conversations", "/api/v1/trend-radar"):
+            with self.subTest(owner_b_list=path):
+                self.assertEqual(self.client.get(path, headers=self.user_b_headers).json()["total"], 0)
+        for path in (
+            f"/api/v1/queue/{queue_a}",
+            f"/api/v1/runs/{run_a}",
+            f"/api/v1/conversations/{conversation_a}",
+        ):
+            with self.subTest(owner_b_direct_id=path):
+                self.assertEqual(self.client.get(path, headers=self.user_b_headers).status_code, 404)
+
+        queue_b = self._create_queue_item(self.user_b_headers, "Owner B smoke draft.")
+        conversation_b = self._create_conversation(self.user_b_headers, "Owner B smoke conversation")
+        relogin_a_headers = auth_headers(self.store, self.dashboard_auth, "user-a", "x-user-a")
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/v1/queue", headers=relogin_a_headers).json()["items"]],
+            [queue_a],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/v1/conversations", headers=relogin_a_headers).json()["items"]],
+            [conversation_a],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/v1/trend-radar", headers=relogin_a_headers).json()["items"]],
+            [trend_a_id],
+        )
+        self.assertNotIn(queue_b, [item["id"] for item in self.client.get("/api/v1/queue", headers=relogin_a_headers).json()["items"]])
+        self.assertNotIn(conversation_b, [item["id"] for item in self.client.get("/api/v1/conversations", headers=relogin_a_headers).json()["items"]])
+
     def test_user_b_cannot_read_or_change_user_a_queue_item(self) -> None:
         resources = self._create_resources_for_both_users()
 
@@ -619,6 +693,37 @@ class TenantIsolationTests(unittest.TestCase):
             [event.id],
         )
         self.assertEqual(self.store.list("agent_events", user_id="user-b"), [])
+
+    def test_in_memory_special_upserts_match_postgres_cross_owner_conflict_behavior(self) -> None:
+        """The test store must not hide an ID collision that PostgreSQL rejects as a no-op."""
+        queue_a = QueueItem(
+            id="shared-queue",
+            text="Owner A queue item.",
+            textLength=19,
+            status="draft",
+            risk="low",
+            source="test",
+            userId="user-a",
+        ).model_dump(mode="json")
+        queue_b = {**queue_a, "userId": "user-b", "text": "Owner B overwrite."}
+        run_a = RunRecord(
+            id="shared-run",
+            queueItemId="shared-queue",
+            mode="dry_run",
+            status="completed",
+            userId="user-a",
+        ).model_dump(mode="json")
+        run_b = {**run_a, "userId": "user-b", "message": "Owner B overwrite."}
+
+        self.store.upsert_queue_item(queue_a)
+        self.store.upsert_queue_item(queue_b)
+        self.store.upsert_run(run_a)
+        self.store.upsert_run(run_b)
+
+        self.assertEqual(self.store.queue_item("shared-queue", user_id="user-a")["text"], queue_a["text"])
+        self.assertIsNone(self.store.queue_item("shared-queue", user_id="user-b"))
+        self.assertEqual(self.store.runs(user_id="user-a")[0]["userId"], "user-a")
+        self.assertEqual(self.store.runs(user_id="user-b"), [])
 
     def test_artifact_registration_requires_allowlisted_path_before_owner_index_write(self) -> None:
         """Catches DB records for unsafe paths and directory-scan discovery of unregistered files."""

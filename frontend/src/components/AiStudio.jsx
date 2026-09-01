@@ -123,6 +123,11 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   const [agentConfigNotice, setAgentConfigNotice] = useState("");
   const sourceRef = useRef(null);
 
+  const closeEventSource = useCallback((source = sourceRef.current) => {
+    source?.close();
+    if (sourceRef.current === source) sourceRef.current = null;
+  }, []);
+
   const refreshSessions = useCallback(async () => {
     const data = await getConversations();
     setSessions(data.items || []);
@@ -134,7 +139,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   }, []);
 
   const connect = useCallback((runId, conversationNumber = sessionNumber) => {
-    sourceRef.current?.close();
+    closeEventSource();
     const source = new EventSource(`${API_BASE_URL}/api/v1/pipeline-runs/${runId}/events`, { withCredentials: true });
     sourceRef.current = source;
     const update = (event) => {
@@ -142,7 +147,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
       const next = payload.run || payload;
       setRun(next);
       if (["completed", "failed", "interrupted"].includes(next.status)) {
-        source.close();
+        closeEventSource(source);
         Promise.all([
           refreshSessions(),
           conversationNumber ? getConversationBySessionNumber(conversationNumber).then(setConversation) : Promise.resolve()
@@ -155,7 +160,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
         const next = await getPipelineRun(runId);
         setRun(next);
         if (["completed", "failed", "interrupted"].includes(next.status)) {
-          source.close();
+          closeEventSource(source);
           await Promise.all([
             refreshSessions(),
             conversationNumber ? getConversationBySessionNumber(conversationNumber).then(setConversation) : Promise.resolve()
@@ -165,7 +170,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
         // EventSource reconnects while the backend is available.
       }
     };
-  }, [refreshSessions, sessionNumber]);
+  }, [closeEventSource, refreshSessions, sessionNumber]);
 
   const loadSession = useCallback(async (number) => {
     const data = await getConversationBySessionNumber(number);
@@ -178,7 +183,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
 
   useEffect(() => {
     let cancelled = false;
-    sourceRef.current?.close();
+    closeEventSource();
     setLoading(true);
     setError("");
     setConversation(null);
@@ -198,9 +203,9 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
     initialise();
     return () => {
       cancelled = true;
-      sourceRef.current?.close();
+      closeEventSource();
     };
-  }, [sessionNumber, loadSession, refreshAgentConfigs, refreshSessions]);
+  }, [closeEventSource, sessionNumber, loadSession, refreshAgentConfigs, refreshSessions]);
 
   useEffect(() => {
     getLatestTrendReport().then(setTrendReport).catch(() => setTrendReport(null));
@@ -314,7 +319,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
     setDeletingSession(session.id);
     setError("");
     try {
-      if (session.sessionNumber === sessionNumber) sourceRef.current?.close();
+      if (session.sessionNumber === sessionNumber) closeEventSource();
       await deleteConversation(session.id);
       await refreshSessions();
       if (session.sessionNumber === sessionNumber) {

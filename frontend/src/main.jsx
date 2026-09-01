@@ -403,7 +403,7 @@ function XLoginScreen() {
   );
 }
 
-function Dashboard({ onLogout }) {
+function Dashboard({ onLogout, identityKey }) {
   const [settings, setSettings] = useState(null);
   const [queue, setQueue] = useState([]);
   const [runs, setRuns] = useState([]);
@@ -600,7 +600,7 @@ function Dashboard({ onLogout }) {
       </aside>
 
       {view === "studio" ? (
-        <section className="content"><AiStudio sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { window.history.pushState(null, "", "/#queue"); setPendingSection("queue"); setRoute({ view: "dashboard", sessionNumber: null }); refresh().catch((err) => setError(err.message)); }} /></section>
+          <section className="content"><AiStudio key={`ai-studio-${identityKey}`} sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { window.history.pushState(null, "", "/#queue"); setPendingSection("queue"); setRoute({ view: "dashboard", sessionNumber: null }); refresh().catch((err) => setError(err.message)); }} /></section>
       ) : view === "trend" ? (
         <section className="content"><TrendRadar /></section>
       ) : (
@@ -921,7 +921,8 @@ function App() {
   }
   if (!session.passwordAccepted) return <PasswordLoginScreen onAccepted={setSession} />;
   if (!session.authenticated) return <XLoginScreen />;
-  return <Dashboard onLogout={async () => {
+  const identityKey = session.user?.id || "authenticated-user";
+  return <Dashboard key={`dashboard-${identityKey}`} identityKey={identityKey} onLogout={async () => {
     try {
       setSession(await logout());
     } finally {

@@ -59,9 +59,18 @@ class SchedulerWorkerTests(unittest.TestCase):
                         raise RuntimeError("owner A read failed")
                     return super().queue_item(item_id, user_id=user_id)
 
+            class RecordingPublisher(FakePublisher):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.calls: list[tuple[str | None, str | None]] = []
+
+                async def publish_once(self, text: str, *, user_id: str | None = None, x_account_id: str | None = None):
+                    self.calls.append((user_id, x_account_id))
+                    return await super().publish_once(text, user_id=user_id, x_account_id=x_account_id)
+
             store = OwnerAFailingStore()
-            worker = SchedulerWorker(self._settings(Path(temp_dir)), store)
-            worker.publisher = FakePublisher()
+            publisher = RecordingPublisher()
+            worker = SchedulerWorker(self._settings(Path(temp_dir)), store, publisher=publisher)
             now = datetime(2026, 1, 2, tzinfo=timezone.utc)
             invalid = self._item("invalid-owner", "approved", now - timedelta(minutes=2), user_id="")
             due_a = self._item("due-a", "approved", now - timedelta(minutes=1), user_id="user-a").model_copy(
@@ -86,11 +95,20 @@ class SchedulerWorkerTests(unittest.TestCase):
                     ).model_dump(mode="json")
                 )
 
-            asyncio.run(worker.run_cycle(now))
+            async def run_worker_cycle() -> None:
+                await worker.run_cycle(now)
+                await asyncio.sleep(0)
+
+            asyncio.run(run_worker_cycle())
 
             self.assertEqual(len(store.runs(user_id="user-a")), 1)
             self.assertEqual(len(store.runs(user_id="user-b")), 2)
-            self.assertTrue(all(row["userId"] == "user-b" for row in store.runs(user_id="user-b")))
+            scheduled_run = next(row for row in store.runs(user_id="user-b") if row["mode"] == "publish")
+            self.assertEqual(scheduled_run["userId"], "user-b")
+            self.assertEqual(scheduled_run["xAccountId"], "account-b")
+            self.assertEqual(publisher.calls, [("user-b", "account-b")])
+            self.assertEqual(store.tables["queue_items"]["due-a"]["status"], "approved")
+            self.assertEqual(store.tables["queue_items"]["due-b"]["status"], "posted")
 
     def test_worker_refuses_to_start_when_owner_bootstrap_fails(self) -> None:
         class RefusingStore(InMemoryStore):
