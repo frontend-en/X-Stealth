@@ -160,6 +160,22 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft.userId, "user-a")
         self.assertEqual(QueueService(store, user_id="user-a").get_item(draft.id).text, finished.candidates[0].text)
 
+    async def test_pipeline_rejects_a_draft_service_for_a_different_owner(self) -> None:
+        orchestrator, store = self._orchestrator(user_id="user-a")
+        conversation = orchestrator.create_conversation("Test")
+        _, run = orchestrator.start(conversation.id, "Draft a B2B post")
+        await orchestrator.tasks[run.id]
+
+        with self.assertRaisesRegex(ValueError, "owner"):
+            orchestrator.create_draft(
+                run.id,
+                "candidate-1",
+                queue_service=QueueService(store, user_id="user-b"),
+            )
+
+        self.assertEqual(QueueService(store, user_id="user-a").list_items(), ([], 0))
+        self.assertEqual(QueueService(store, user_id="user-b").list_items(), ([], 0))
+
     async def test_completion_event_is_published_after_chief_message_is_saved(self) -> None:
         orchestrator, _ = self._orchestrator()
         conversation = orchestrator.create_conversation("Test")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -107,6 +108,7 @@ app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0", lifespan=lifesp
 AUTH_COOKIE_NAME = "x_autoposter_session"
 PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
 app.state.dashboard_auth = DashboardAuth()
+app.state.pipeline_orchestrators_lock = Lock()
 PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session", "/api/v1/auth/x/callback"})
 PASSWORD_GATED_API_PATHS = frozenset({"/api/v1/auth/logout", "/api/v1/auth/x/login"})
 
@@ -234,18 +236,19 @@ def get_pipeline_orchestrator(
     store: Annotated[PostgresStore, Depends(get_store)],
     user: Annotated[dict, Depends(get_current_user)],
 ) -> PipelineOrchestrator:
-    orchestrators: dict[str, PipelineOrchestrator] | None = getattr(
-        app.state, "pipeline_orchestrators", None
-    )
-    if orchestrators is None:
-        orchestrators = {}
-        app.state.pipeline_orchestrators = orchestrators
-    user_id = user["id"]
-    orchestrator = orchestrators.get(user_id)
-    if orchestrator is None:
-        orchestrator = PipelineOrchestrator(settings, store, user_id=user_id)
-        orchestrators[user_id] = orchestrator
-    return orchestrator
+    with app.state.pipeline_orchestrators_lock:
+        orchestrators: dict[str, PipelineOrchestrator] | None = getattr(
+            app.state, "pipeline_orchestrators", None
+        )
+        if orchestrators is None:
+            orchestrators = {}
+            app.state.pipeline_orchestrators = orchestrators
+        user_id = user["id"]
+        orchestrator = orchestrators.get(user_id)
+        if orchestrator is None:
+            orchestrator = PipelineOrchestrator(settings, store, user_id=user_id)
+            orchestrators[user_id] = orchestrator
+        return orchestrator
 
 
 def get_trend_radar_service(

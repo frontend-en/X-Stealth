@@ -656,6 +656,8 @@ class PipelineOrchestrator:
         return run
 
     def create_draft(self, run_id: str, candidate_id: str, *, queue_service: QueueService, **metadata: Any):
+        if queue_service.user_id != self.user_id:
+            raise ValueError("Draft queue owner does not match pipeline owner.")
         run = self.get_run(run_id)
         if run is None or run.status != "completed":
             raise ValueError("Only a completed pipeline can create a draft.")

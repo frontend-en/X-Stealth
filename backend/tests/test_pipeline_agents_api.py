@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -18,6 +21,7 @@ from tests.fakes import InMemoryStore  # noqa: E402
 class PipelineAgentApiTests(unittest.TestCase):
     def setUp(self) -> None:
         store = InMemoryStore()
+        self.store = store
         self.orchestrator = PipelineOrchestrator(Settings(), store, user_id="user-42")
         self.other_orchestrator = PipelineOrchestrator(Settings(), store, user_id="user-84")
         app.state.pipeline_orchestrators = {
@@ -52,6 +56,51 @@ class PipelineAgentApiTests(unittest.TestCase):
         self.assertEqual(other.status_code, 200)
         self.assertIs(app.state.pipeline_orchestrators["user-42"], self.orchestrator)
         self.assertIs(app.state.pipeline_orchestrators["user-84"], self.other_orchestrator)
+
+    def test_concurrent_same_user_cache_misses_construct_once_and_preserve_other_users(self) -> None:
+        app.state.pipeline_orchestrators = {}
+        real_orchestrator = PipelineOrchestrator
+        first_constructing = Event()
+        second_constructing = Event()
+        release_first = Event()
+        counter_lock = Lock()
+        construction_count = 0
+
+        class DelayedPipelineOrchestrator(real_orchestrator):
+            def __init__(self, *args, **kwargs) -> None:
+                nonlocal construction_count
+                with counter_lock:
+                    construction_count += 1
+                    ordinal = construction_count
+                if ordinal == 1:
+                    first_constructing.set()
+                    if not release_first.wait(timeout=5):
+                        raise TimeoutError("Timed out waiting to release the first cache construction")
+                elif kwargs.get("user_id") == "user-42":
+                    second_constructing.set()
+                super().__init__(*args, **kwargs)
+
+        def resolve(user_id: str) -> PipelineOrchestrator:
+            return get_pipeline_orchestrator(Settings(), self.store, {"id": user_id})
+
+        with patch("src.api.app.PipelineOrchestrator", DelayedPipelineOrchestrator):
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                first_future = executor.submit(resolve, "user-42")
+                self.assertTrue(first_constructing.wait(timeout=5))
+                second_future = executor.submit(resolve, "user-42")
+                other_future = executor.submit(resolve, "user-84")
+                second_constructing.wait(timeout=2)
+                release_first.set()
+                first = first_future.result(timeout=5)
+                second = second_future.result(timeout=5)
+                other = other_future.result(timeout=5)
+
+        self.assertIs(first, second)
+        self.assertEqual(construction_count, 2)
+        self.assertIsNot(first, other)
+        self.assertEqual(set(app.state.pipeline_orchestrators), {"user-42", "user-84"})
+        self.assertIs(app.state.pipeline_orchestrators["user-42"], first)
+        self.assertIs(app.state.pipeline_orchestrators["user-84"], other)
 
     def test_lists_and_updates_pipeline_agent_configurations(self) -> None:
         listed = self.client.get("/api/v1/pipeline-agents", headers=self.headers)
