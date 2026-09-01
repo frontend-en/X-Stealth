@@ -24,6 +24,8 @@ services:
         value: "true"
       - key: DATABASE_URL
         sync: false
+      - key: LEGACY_OWNER_X_USER_ID
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL
@@ -35,7 +37,7 @@ services:
       - key: TREND_RADAR_WINDOW_HOURS
         value: "24"
       - key: TREND_RADAR_PROFILE
-        value: Русскоязычный рынок России и СНГ: новые легальные и этичные модели заработка с помощью ИИ для владельцев малого бизнеса и самостоятельных специалистов
+        value: "Русскоязычный рынок России и СНГ: новые легальные и этичные модели заработка с помощью ИИ для владельцев малого бизнеса и самостоятельных специалистов"
   - type: cron
     name: x-stealth-trend-radar
     repo: https://github.com/frontend-en/X-Stealth
@@ -49,7 +51,15 @@ services:
     envVars:
       - key: LOG_LEVEL
         value: INFO
+      - key: DRY_RUN
+        value: "true"
+      - key: POSTING_ENABLED
+        value: "false"
+      - key: HEADLESS
+        value: "true"
       - key: DATABASE_URL
+        sync: false
+      - key: LEGACY_OWNER_X_USER_ID
         sync: false
       - key: OPENAI_API_KEY
         sync: false
@@ -62,4 +72,4 @@ services:
       - key: TREND_RADAR_WINDOW_HOURS
         value: "24"
       - key: TREND_RADAR_PROFILE
-        value: Русскоязычный рынок России и СНГ: новые легальные и этичные модели заработка с помощью ИИ для владельцев малого бизнеса и самостоятельных специалистов
+        value: "Русскоязычный рынок России и СНГ: новые легальные и этичные модели заработка с помощью ИИ для владельцев малого бизнеса и самостоятельных специалистов"

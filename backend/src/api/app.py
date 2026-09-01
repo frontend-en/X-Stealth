@@ -631,14 +631,31 @@ def get_run(run_id: str, run_service: Annotated[RunService, Depends(get_run_serv
     return run
 
 
+def _owned_queue_item_or_404(queue_service: QueueService, item_id: str) -> QueueItem:
+    item = queue_service.get_item(item_id)
+    if item is None:
+        raise api_error(404, "NOT_FOUND", "Queue item was not found.", {"itemId": item_id})
+    return item
+
+
 @app.post("/api/v1/runs/dry-run", response_model=StartRunResponse)
-def start_dry_run(request: StartRunRequest, run_service: Annotated[RunService, Depends(get_run_service)]):
+def start_dry_run(
+    request: StartRunRequest,
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
+    run_service: Annotated[RunService, Depends(get_run_service)],
+):
+    _owned_queue_item_or_404(queue_service, request.queueItemId)
     run = run_service.start_dry_run(request.queueItemId)
     return StartRunResponse(runId=run.id, status=run.status)
 
 
 @app.post("/api/v1/runs/publish", response_model=StartRunResponse)
-async def start_publish(request: StartPublishRequest, run_service: Annotated[RunService, Depends(get_run_service)]):
+async def start_publish(
+    request: StartPublishRequest,
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
+    run_service: Annotated[RunService, Depends(get_run_service)],
+):
+    _owned_queue_item_or_404(queue_service, request.queueItemId)
     if not request.confirm:
         raise api_error(400, "VALIDATION_ERROR", "Publish confirmation is required.", {"field": "confirm"})
     allowed, reason = run_service.can_start_publish(request.queueItemId)
@@ -701,8 +718,10 @@ def agent_create_draft(
 @app.post("/api/v1/agent/runs/dry-run", response_model=StartRunResponse)
 def agent_start_dry_run(
     request: StartRunRequest,
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
     harness: Annotated[AgentHarness, Depends(get_agent_harness)],
 ) -> StartRunResponse:
+    _owned_queue_item_or_404(queue_service, request.queueItemId)
     try:
         run = harness.start_dry_run(request.queueItemId)
     except ValueError as exc:
@@ -713,8 +732,10 @@ def agent_start_dry_run(
 @app.post("/api/v1/agent/runs/publish-request", response_model=AgentPublishDecision)
 def agent_request_publish(
     request: AgentPublishRequest,
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
     harness: Annotated[AgentHarness, Depends(get_agent_harness)],
 ) -> AgentPublishDecision:
+    _owned_queue_item_or_404(queue_service, request.queueItemId)
     return harness.request_publish(request)
 
 

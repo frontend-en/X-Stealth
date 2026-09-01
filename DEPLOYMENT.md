@@ -77,28 +77,46 @@ The deployment must assign a real X identity to every pre-existing business
 row before the API or scheduler is allowed to start. If the database contains
 legacy rows with a missing or blank `user_id`, set
 `LEGACY_OWNER_X_USER_ID` in `.env.prod` to the one existing owner's X user ID.
-This setting is mandatory for that migration; never leave it blank, and never
-use it to make legacy data shared between dashboard users. A database without
-legacy ownerless rows does not need the setting.
+This setting is a migration input only: it is mandatory while ownerless rows
+exist, but it is never used as the runtime identity for the scheduler or Trend
+Radar. Never use it to make legacy data shared between dashboard users. A
+database without legacy ownerless rows does not need the setting. The migration
+also normalizes legacy pipeline-agent override IDs; if both a stale logical-ID
+row and a newer owner-prefixed row exist, the owner-prefixed row wins.
 
 Perform the migration in this order:
 
-1. Take a PostgreSQL backup while the database container is running, then stop
-   the Compose stack. For example:
+1. Stop only application processes, then take a PostgreSQL backup while the
+   database remains running. These are the exact production Compose commands:
 
    ```sh
-   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres \
-     pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" > before-tenant-ownership.sql
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml stop api bot
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > before-tenant-ownership.sql
+   test -s before-tenant-ownership.sql
    ```
 
-2. Verify the backup is non-empty and keep it outside the deployment host.
-3. Set `LEGACY_OWNER_X_USER_ID` to the explicit legacy owner's X user ID in
-   `.env.prod`, then start the API once. Startup applies the migration
-   atomically before it serves requests; do not run multiple application
-   instances for this first startup.
-4. Run the ownership checks below. Only after they return zero ownerless rows
-   should the scheduler be started. Retain the explicit setting until the
-   checks and rollback window are complete.
+2. Copy the non-empty backup off-host. Set `LEGACY_OWNER_X_USER_ID` to the
+   explicit legacy owner's X user ID in `.env.prod`.
+3. Start the API alone. Startup applies the migration in one transaction before
+   serving requests; do not run multiple API instances for this first startup:
+
+   ```sh
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps api
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml logs --tail=200 api
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml exec -T api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=10).read().decode())"
+   ```
+
+4. Run the ownership checks below. Only after every count is zero, start the
+   scheduler with the exact worker-only command:
+
+   ```sh
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps bot
+   docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml logs --tail=200 bot
+   ```
+
+Retain the explicit legacy setting until the checks and rollback window are
+complete. On Render, set the same migration-only value on the API and cron for
+that window; it is not a tenant selector.
 
 Run this query in PostgreSQL after migration. Every value in `ownerless_rows`
 must be `0`:
@@ -116,6 +134,48 @@ UNION ALL SELECT 'trend_reports', COUNT(*) FROM trend_reports WHERE user_id IS N
 UNION ALL SELECT 'artifact_records', COUNT(*) FROM artifact_records WHERE user_id IS NULL OR btrim(user_id) = ''
 UNION ALL SELECT 'x_accounts', COUNT(*) FROM x_accounts WHERE user_id IS NULL OR btrim(user_id) = '';
 ```
+
+### Restore the pre-migration backup
+
+If validation fails, keep API and workers stopped, restore the non-empty backup,
+then deploy the previous known-good application revision before restarting it:
+
+```sh
+test -s before-tenant-ownership.sql
+docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml stop api bot
+docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres sh -ec 'dropdb --if-exists --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml exec -T postgres sh -ec 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < before-tenant-ownership.sql
+docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps api
+docker compose --env-file .env.prod --project-name x-stealth-autoposter-prod -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps bot
+```
+
+## PostgreSQL 16 integration gate
+
+Normal unit discovery skips this gate unless `TEST_POSTGRES_DSN` is present.
+Run it before deployment against a disposable PostgreSQL 16 instance. This
+exact Linux command sequence uses test-only credentials and a dynamic loopback
+port; it never reads `.env.prod`, `.env`, or browser session state:
+
+```sh
+docker run --rm -d --name x-stealth-postgres-gate -e POSTGRES_DB=tenant_gate -e POSTGRES_USER=gate_user -e POSTGRES_PASSWORD=gate_password -p 127.0.0.1::5432 postgres:16-alpine
+until docker exec x-stealth-postgres-gate pg_isready -U gate_user -d tenant_gate; do sleep 1; done
+PG_GATE_PORT="$(docker port x-stealth-postgres-gate 5432/tcp | awk -F: 'END {print $NF}')"
+TEST_POSTGRES_DSN="postgresql://gate_user:gate_password@127.0.0.1:${PG_GATE_PORT}/tenant_gate" make backend-postgres-integration
+docker stop x-stealth-postgres-gate
+```
+
+The gate loads a `d62a926`-shaped schema, verifies missing-owner rollback,
+configured migration and config normalization, non-empty ownership constraints,
+tenant-local uniqueness and reads, direct API config updates, and cross-owner
+write-conflict detection.
+
+## Trend Radar cron ownership
+
+The Render cron enumerates application users through a dedicated internal
+repository method, constructs one owner-scoped `TrendRadarService` per tenant,
+and continues with remaining tenants if one run fails. It never derives a
+runtime owner from `LEGACY_OWNER_X_USER_ID`. Keep `DRY_RUN=true`,
+`POSTING_ENABLED=false`, and `HEADLESS=true` on both Render services.
 
 ## Safe tenant smoke test
 

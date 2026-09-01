@@ -110,6 +110,104 @@ class SchedulerWorkerTests(unittest.TestCase):
             self.assertEqual(store.tables["queue_items"]["due-a"]["status"], "approved")
             self.assertEqual(store.tables["queue_items"]["due-b"]["status"], "posted")
 
+    def test_due_selection_ignores_more_than_two_hundred_newer_decoys_and_progresses_by_limit(self) -> None:
+        """Catches Python-side due filtering and a batch that repeatedly hides older work."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = InMemoryStore()
+            worker = SchedulerWorker(
+                self._settings(Path(temp_dir)),
+                store,
+                publisher=FakePublisher(),
+            )
+            now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+            due_ids: list[str] = []
+            for index in range(3):
+                owner = f"user-due-{index}"
+                item = self._item(
+                    f"due-{index}",
+                    "approved",
+                    now - timedelta(minutes=3 - index),
+                    user_id=owner,
+                ).model_copy(
+                    update={"dryRunId": f"dry-{index}", "xAccountId": f"account-{index}"}
+                )
+                due_ids.append(item.id)
+                store.upsert_queue_item(item.model_dump(mode="json"))
+                store.upsert_run(
+                    RunRecord(
+                        id=f"dry-{index}",
+                        queueItemId=item.id,
+                        mode="dry_run",
+                        status="completed",
+                        startedAt=now - timedelta(minutes=5),
+                        finishedAt=now - timedelta(minutes=5),
+                        userId=owner,
+                    ).model_dump(mode="json")
+                )
+
+            for index in range(225):
+                status = "approved" if index % 2 else "draft"
+                scheduled_for = now + timedelta(days=1) if status == "approved" else None
+                decoy = self._item(
+                    f"decoy-{index:03d}",
+                    status,
+                    scheduled_for,
+                    user_id=f"user-decoy-{index}",
+                ).model_copy(update={"createdAt": now + timedelta(minutes=index)})
+                store.upsert_queue_item(decoy.model_dump(mode="json"))
+
+            async def run_three_small_cycles() -> None:
+                for _ in range(3):
+                    await worker.run_cycle(now, limit=1)
+                    await asyncio.sleep(0)
+
+            asyncio.run(run_three_small_cycles())
+
+            self.assertEqual(
+                [store.tables["queue_items"][item_id]["status"] for item_id in due_ids],
+                ["posted", "posted", "posted"],
+            )
+            self.assertTrue(
+                all(store.tables["queue_items"][f"decoy-{index:03d}"]["status"] != "posted" for index in range(225))
+            )
+
+    def test_scalar_malformed_row_isolated_without_aborting_valid_due_item(self) -> None:
+        """Catches exception logging that calls .get() on a non-mapping row."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+            class ScalarRowStore(InMemoryStore):
+                def scheduler_due_queue_items(self, *, now: datetime, limit: int):
+                    return [17, self.tables["queue_items"]["due-valid"]]
+
+            store = ScalarRowStore()
+            item = self._item(
+                "due-valid", "approved", now - timedelta(minutes=1), user_id="user-valid"
+            ).model_copy(update={"dryRunId": "dry-valid", "xAccountId": "account-valid"})
+            store.upsert_queue_item(item.model_dump(mode="json"))
+            store.upsert_run(
+                RunRecord(
+                    id="dry-valid",
+                    queueItemId=item.id,
+                    mode="dry_run",
+                    status="completed",
+                    startedAt=now - timedelta(minutes=2),
+                    finishedAt=now - timedelta(minutes=2),
+                    userId="user-valid",
+                ).model_dump(mode="json")
+            )
+            worker = SchedulerWorker(
+                self._settings(Path(temp_dir)), store, publisher=FakePublisher()
+            )
+
+            async def run_worker_cycle() -> None:
+                await worker.run_cycle(now)
+                await asyncio.sleep(0)
+
+            asyncio.run(run_worker_cycle())
+
+            self.assertEqual(store.tables["queue_items"]["due-valid"]["status"], "posted")
+
     def test_worker_refuses_to_start_when_owner_bootstrap_fails(self) -> None:
         class RefusingStore(InMemoryStore):
             def bootstrap(self, _legacy_owner_x_user_id: str | None) -> None:
@@ -143,6 +241,28 @@ class SchedulerWorkerTests(unittest.TestCase):
 
             self.assertFalse(allowed)
             self.assertIn("Next publish attempt", reason or "")
+
+    def test_run_ids_remain_unique_when_the_clock_is_frozen(self) -> None:
+        """Catches timestamp-only run IDs that turn a second write into an overwrite."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = InMemoryStore()
+            queue = QueueService(store, "user-a")
+            service = RunService(
+                self._settings(Path(temp_dir)),
+                queue,
+                None,
+                store=store,
+                user_id="user-a",
+            )
+            item = queue.create_item("Frozen-clock dry run.")
+            fixed = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+
+            with patch.object(service, "_now", return_value=fixed):
+                first = service.start_dry_run(item.id)
+                second = service.start_dry_run(item.id)
+
+            self.assertNotEqual(first.id, second.id)
+            self.assertEqual(len(store.runs(user_id="user-a")), 2)
 
 
 class RunArtifactRegistrationTests(unittest.IsolatedAsyncioTestCase):

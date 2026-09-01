@@ -4,6 +4,7 @@ import unittest
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from src.agent.pipeline import OpenAIStageClient, PipelineOrchestrator, StageResult
@@ -59,6 +60,21 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.tables["chat_messages"][message.id]["userId"], "user-a")
         self.assertEqual(store.tables["pipeline_runs"][run.id]["userId"], "user-a")
         await orchestrator.tasks[run.id]
+
+    async def test_pipeline_run_ids_remain_unique_when_the_clock_is_frozen(self) -> None:
+        """Catches timestamp-only pipeline IDs that overwrite a completed run."""
+        orchestrator, store = self._orchestrator()
+        conversation = orchestrator.create_conversation("Frozen clock")
+        fixed = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+
+        with patch("src.agent.pipeline._now", return_value=fixed):
+            _, first = orchestrator.start(conversation.id, "First draft")
+            await orchestrator.tasks[first.id]
+            _, second = orchestrator.start(conversation.id, "Second draft")
+            await orchestrator.tasks[second.id]
+
+        self.assertNotEqual(first.id, second.id)
+        self.assertEqual(len(store.tables["pipeline_runs"]), 2)
 
     async def test_pipeline_create_requests_reject_client_supplied_owner(self) -> None:
         with self.assertRaises(ValidationError):

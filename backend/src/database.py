@@ -6,6 +6,7 @@ and the ownership index for downloadable artifacts live in PostgreSQL.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Iterable
 
 import psycopg
@@ -273,6 +274,8 @@ class PostgresStore:
                     (user_id, user_id),
                 )
 
+        PostgresStore._normalize_pipeline_agent_configs(cursor)
+
         cursor.execute(
             """
             INSERT INTO conversation_session_counters (user_id, last_value)
@@ -351,8 +354,86 @@ class PostgresStore:
             """
             INSERT INTO schema_migrations (version)
             VALUES ('004_tenant_ownership'),
-                   ('005_tenant_ownership_hardening')
+                   ('005_tenant_ownership_hardening'),
+                   ('006_pipeline_agent_config_ids')
             ON CONFLICT DO NOTHING
+            """
+        )
+
+    @staticmethod
+    def _normalize_pipeline_agent_configs(cursor) -> None:
+        """Normalize legacy logical IDs while deterministically retiring duplicates.
+
+        A partially migrated owner-prefixed row is authoritative over its stale
+        logical-ID predecessor.  Both statements run inside the bootstrap
+        transaction, so a later constraint or schema failure restores every row.
+        """
+        normalized_rows = """
+            SELECT
+                id AS source_id,
+                user_id,
+                updated_at,
+                CASE
+                    WHEN NULLIF(btrim(payload->>'agentId'), '') IS NOT NULL THEN
+                        CASE
+                            WHEN btrim(payload->>'agentId') LIKE
+                                 'pipeline-agent-config:' || user_id || ':%'
+                            THEN substring(
+                                btrim(payload->>'agentId')
+                                FROM char_length('pipeline-agent-config:' || user_id || ':') + 1
+                            )
+                            ELSE btrim(payload->>'agentId')
+                        END
+                    WHEN id LIKE 'pipeline-agent-config:' || user_id || ':%'
+                    THEN substring(
+                        id FROM char_length('pipeline-agent-config:' || user_id || ':') + 1
+                    )
+                    ELSE id
+                END AS agent_id
+            FROM pipeline_agent_configs
+        """
+        cursor.execute(
+            f"""
+            WITH normalized AS ({normalized_rows}),
+            targets AS (
+                SELECT *, 'pipeline-agent-config:' || user_id || ':' || agent_id AS target_id
+                FROM normalized
+            ),
+            ranked AS (
+                SELECT *, row_number() OVER (
+                    PARTITION BY user_id, target_id
+                    ORDER BY (source_id = target_id) DESC, updated_at DESC, source_id DESC
+                ) AS preference
+                FROM targets
+            )
+            DELETE FROM pipeline_agent_configs AS config
+            USING ranked
+            WHERE config.id = ranked.source_id
+              AND ranked.preference > 1
+            """
+        )
+        cursor.execute(
+            f"""
+            WITH normalized AS ({normalized_rows}),
+            targets AS (
+                SELECT *, 'pipeline-agent-config:' || user_id || ':' || agent_id AS target_id
+                FROM normalized
+            )
+            UPDATE pipeline_agent_configs AS config
+            SET id = targets.target_id,
+                payload = config.payload || jsonb_build_object(
+                    'id', targets.target_id,
+                    'agentId', targets.agent_id,
+                    'userId', targets.user_id
+                )
+            FROM targets
+            WHERE config.id = targets.source_id
+              AND (
+                  config.id <> targets.target_id
+                  OR config.payload->>'id' IS DISTINCT FROM targets.target_id
+                  OR config.payload->>'agentId' IS DISTINCT FROM targets.agent_id
+                  OR config.payload->>'userId' IS DISTINCT FROM targets.user_id
+              )
             """
         )
 
@@ -371,6 +452,7 @@ class PostgresStore:
                 """,
                 self._queue_params(payload, user_id),
             )
+            self._require_tenant_write(cursor, "queue_items", payload["id"])
 
     def queue_items(
         self, limit: int, offset: int = 0, *, user_id: str
@@ -398,16 +480,30 @@ class PostgresStore:
             row = cursor.fetchone()
             return row["payload"] if row else None
 
-    def scheduler_queue_items(self, *, limit: int) -> list[dict[str, Any]]:
-        """Internal worker-only cross-tenant read."""
+    def scheduler_due_queue_items(
+        self, *, now: datetime, limit: int
+    ) -> list[dict[str, Any]]:
+        """Internal worker-only cross-tenant read of approved, due work."""
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT payload FROM queue_items "
-                "ORDER BY created_at DESC NULLS LAST, id DESC LIMIT %s",
-                (limit,),
+                "WHERE status = 'approved' "
+                "AND scheduled_for IS NOT NULL AND scheduled_for <= %s "
+                "ORDER BY scheduled_for ASC, created_at ASC NULLS LAST, id ASC "
+                "LIMIT %s",
+                (now, limit),
             )
             return [row["payload"] for row in cursor.fetchall()]
+
+    def trend_radar_tenant_user_ids(self) -> list[str]:
+        """Internal worker-only enumeration of application tenant IDs."""
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM users WHERE btrim(id) <> '' ORDER BY id"
+            )
+            return [str(row["id"]) for row in cursor.fetchall()]
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         user_id = self._require_user_id(payload.get("userId"))
@@ -430,6 +526,7 @@ class PostgresStore:
                     "x_account_id": payload.get("xAccountId"),
                 },
             )
+            self._require_tenant_write(cursor, "runs", payload["id"])
 
     def runs(self, *, user_id: str, limit: int | None = None) -> list[dict[str, Any]]:
         owner = self._require_user_id(user_id)
@@ -537,6 +634,8 @@ class PostgresStore:
                 f"INSERT INTO {table} ({', '.join(column_names)}) VALUES ({placeholders}) {conflict}",
                 values,
             )
+            if table in TENANT_STATE_TABLES:
+                self._require_tenant_write(cursor, table, payload["id"])
 
     def get(
         self, table: str, record_id: str, *, user_id: str | None = None
@@ -657,6 +756,13 @@ class PostgresStore:
         if not user_id or not user_id.strip():
             raise ValueError("A non-empty user_id is required for tenant-owned state")
         return user_id
+
+    @staticmethod
+    def _require_tenant_write(cursor, table: str, record_id: str) -> None:
+        if getattr(cursor, "rowcount", 1) != 1:
+            raise RuntimeError(
+                f"Tenant owner conflict prevented write to {table} for id {record_id}"
+            )
 
     @staticmethod
     def _validate_table(table: str) -> None:

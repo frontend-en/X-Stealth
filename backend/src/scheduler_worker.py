@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from loguru import logger
@@ -38,12 +39,14 @@ class SchedulerWorker:
             await self.run_cycle()
             await asyncio.sleep(self.settings.scheduler_poll_seconds)
 
-    async def run_cycle(self, now: datetime | None = None) -> None:
+    async def run_cycle(self, now: datetime | None = None, *, limit: int = 200) -> None:
         """Start at most one eligible publish attempt for the current cycle."""
         current_time = now or datetime.now(timezone.utc)
         items: list[QueueItem] = []
-        for raw in self.store.scheduler_queue_items(limit=200):
+        for raw in self.store.scheduler_due_queue_items(now=current_time, limit=limit):
             try:
+                if not isinstance(raw, Mapping):
+                    raise ValueError("Queue row is not a mapping")
                 owner = str(raw.get("userId") or "").strip()
                 if not owner:
                     raise ValueError("Queue item has no owner")
@@ -51,24 +54,14 @@ class SchedulerWorker:
             except Exception:
                 self.log.warning(
                     "Scheduler skipped malformed or ownerless item",
-                    queue_item_id=raw.get("id"),
+                    queue_item_id=raw.get("id") if isinstance(raw, Mapping) else None,
                 )
-        due_items = sorted(
-            (
-                item
-                for item in items
-                if item.status == "approved"
-                and item.scheduledFor is not None
-                and item.scheduledFor <= current_time
-            ),
-            key=lambda item: item.scheduledFor or current_time,
-        )
-        if not due_items:
+        if not items:
             self.log.debug("Scheduler found no due approved items")
             return
 
-        self.log.info("Scheduler found due approved items", count=len(due_items))
-        for item in due_items:
+        self.log.info("Scheduler found due approved items", count=len(items))
+        for item in items:
             try:
                 owner = str(item.userId or "").strip()
                 queue_service = QueueService(self.store, owner)

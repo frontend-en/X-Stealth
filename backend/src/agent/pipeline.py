@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -883,7 +884,7 @@ def _aggregate_usage(usages: Any) -> PipelineUsage:
 
 
 def _id(prefix: str) -> str:
-    return f"{prefix}-{_now().strftime('%Y%m%d-%H%M%S-%f')}"
+    return f"{prefix}-{uuid4().hex}"
 
 
 def _title_from_prompt(content: str) -> str:

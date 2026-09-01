@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from typing import Any
 
 
@@ -41,7 +42,7 @@ class InMemoryStore:
         self._require_user_id(payload.get("userId"))
         existing = self.tables["queue_items"].get(payload["id"])
         if existing and existing.get("userId") != payload.get("userId"):
-            return
+            raise RuntimeError("Tenant owner conflict prevented queue item write")
         self.tables["queue_items"][payload["id"]] = payload
 
     def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
@@ -59,18 +60,38 @@ class InMemoryStore:
         item = self.tables["queue_items"].get(item_id)
         return item if item and item.get("userId") == owner else None
 
-    def scheduler_queue_items(self, *, limit: int) -> list[dict[str, Any]]:
+    def scheduler_due_queue_items(
+        self, *, now: datetime, limit: int
+    ) -> list[dict[str, Any]]:
+        def timestamp(value: Any) -> datetime:
+            if isinstance(value, datetime):
+                return value
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+        due = [
+            item
+            for item in self.tables["queue_items"].values()
+            if item.get("status") == "approved"
+            and item.get("scheduledFor") is not None
+            and timestamp(item["scheduledFor"]) <= now
+        ]
         return sorted(
-            self.tables["queue_items"].values(),
-            key=lambda item: (item.get("createdAt") or "", item["id"]),
-            reverse=True,
+            due,
+            key=lambda item: (timestamp(item["scheduledFor"]), item["id"]),
         )[:limit]
+
+    def trend_radar_tenant_user_ids(self) -> list[str]:
+        return sorted(
+            str(item["id"])
+            for item in self.tables["users"].values()
+            if str(item.get("id") or "").strip()
+        )
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         self._require_user_id(payload.get("userId"))
         existing = self.tables["runs"].get(payload["id"])
         if existing and existing.get("userId") != payload.get("userId"):
-            return
+            raise RuntimeError("Tenant owner conflict prevented run write")
         self.tables["runs"][payload["id"]] = payload
 
     def runs(self, limit: int | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -106,7 +127,7 @@ class InMemoryStore:
         if table in TENANT_TABLES:
             existing = self.tables[table].get(payload["id"])
             if existing and existing.get("userId") != payload.get("userId"):
-                return
+                raise RuntimeError("Tenant owner conflict prevented generic write")
         self.tables[table][payload["id"]] = payload
 
     def get(

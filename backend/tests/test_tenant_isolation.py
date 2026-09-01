@@ -5,6 +5,7 @@ import io
 import os
 import tempfile
 import unittest
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -43,10 +44,15 @@ class RecordingCursor:
     """Minimal psycopg cursor double that records the repository SQL boundary."""
 
     def __init__(
-        self, *, one: list[dict] | None = None, many: list[list[dict]] | None = None
+        self,
+        *,
+        one: list[dict] | None = None,
+        many: list[list[dict]] | None = None,
+        rowcount: int = 1,
     ) -> None:
         self.one = list(one or [])
         self.many = list(many or [])
+        self.rowcount = rowcount
         self.executions: list[tuple[str, object]] = []
 
     def __enter__(self):
@@ -183,6 +189,46 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         self.assertNotIn("user_id = EXCLUDED.user_id,", query)
         self.assertEqual(parameters["user_id"], "user-b")
 
+    def test_all_conditional_tenant_upserts_report_owner_conflicts(self) -> None:
+        """Catches silent rowcount-zero writes reported to callers as successful."""
+        now = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        writes = (
+            (
+                "queue",
+                lambda store: store.upsert_queue_item(
+                    {"id": "shared", "userId": "user-b", "status": "draft"}
+                ),
+            ),
+            (
+                "run",
+                lambda store: store.upsert_run(
+                    {
+                        "id": "shared",
+                        "userId": "user-b",
+                        "status": "completed",
+                        "mode": "dry_run",
+                    }
+                ),
+            ),
+            (
+                "generic",
+                lambda store: store.upsert(
+                    "conversations",
+                    {"id": "shared", "userId": "user-b"},
+                    session_number=1,
+                    updated_at=now,
+                ),
+            ),
+        )
+
+        for label, write in writes:
+            with self.subTest(write=label):
+                cursor = RecordingCursor(rowcount=0)
+                store, connection = self._store(cursor)
+                with patch.object(store, "_connect", return_value=connection):
+                    with self.assertRaisesRegex(RuntimeError, "owner conflict"):
+                        write(store)
+
     def test_session_number_allocator_is_atomic_and_owner_local(self) -> None:
         cursor = RecordingCursor(one=[{"value": 1}, {"value": 2}])
         store, connection = self._store(cursor)
@@ -266,19 +312,37 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
                 self.assertIn("user_id = %s", query)
                 self.assertIn("user-a", parameters)
 
-    def test_scheduler_queue_items_is_the_explicit_cross_tenant_read(self) -> None:
+    def test_scheduler_due_queue_items_filters_and_orders_in_sql(self) -> None:
         cursor = RecordingCursor(
             many=[[{"payload": {"id": "queue-a"}}, {"payload": {"id": "queue-b"}}]]
         )
         store, connection = self._store(cursor)
+        now = datetime(2026, 9, 1, 12, tzinfo=timezone.utc)
 
         with patch.object(store, "_connect", return_value=connection):
-            items = store.scheduler_queue_items(limit=2)
+            items = store.scheduler_due_queue_items(now=now, limit=2)
 
         self.assertEqual([item["id"] for item in items], ["queue-a", "queue-b"])
         query, parameters = cursor.executions[-1]
         self.assertNotIn("user_id =", query)
-        self.assertEqual(parameters, (2,))
+        self.assertIn("status = 'approved'", query)
+        self.assertIn("scheduled_for <= %s", query)
+        self.assertIn("ORDER BY scheduled_for ASC", query)
+        self.assertEqual(parameters, (now, 2))
+
+    def test_trend_radar_tenant_user_ids_is_a_named_internal_enumeration(self) -> None:
+        cursor = RecordingCursor(many=[[{"id": "user-a"}, {"id": "user-b"}]])
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            owners = store.trend_radar_tenant_user_ids()
+
+        self.assertEqual(owners, ["user-a", "user-b"])
+        query, parameters = cursor.executions[-1]
+        self.assertIn("SELECT id FROM users", query)
+        self.assertIn("btrim(id) <> ''", query)
+        self.assertIn("ORDER BY id", query)
+        self.assertIsNone(parameters)
 
     def test_queue_creation_allocates_a_global_id_without_any_unscoped_count_query(self) -> None:
         """Catches authenticated queue ID allocation that queries all tenants."""
@@ -663,6 +727,45 @@ class TenantIsolationTests(unittest.TestCase):
         with self.subTest("update"):
             self.assertEqual(update.status_code, 404)
 
+    def test_foreign_queue_actions_404_after_one_lookup_without_side_effects(self) -> None:
+        """Catches action routes that run config, policy, locks, or audit writes before ownership."""
+        queue_a = self._create_queue_item(self.user_a_headers, "User A action target.")
+        initial_tables = deepcopy(self.store.tables)
+        initial_lock = self.store.locked
+        actions = (
+            ("runs_dry_run", "/api/v1/runs/dry-run", {"queueItemId": queue_a}),
+            (
+                "runs_publish_before_confirmation",
+                "/api/v1/runs/publish",
+                {"queueItemId": queue_a, "confirm": False},
+            ),
+            ("agent_dry_run", "/api/v1/agent/runs/dry-run", {"queueItemId": queue_a}),
+            (
+                "agent_publish_request",
+                "/api/v1/agent/runs/publish-request",
+                {"queueItemId": queue_a, "confirm": False},
+            ),
+        )
+
+        for action, path, payload in actions:
+            with self.subTest(action=action):
+                self.store.tables = deepcopy(initial_tables)
+                self.store.locked = initial_lock
+                lookups: list[tuple[str, str | None]] = []
+                real_queue_item = self.store.queue_item
+
+                def recording_queue_item(item_id: str, user_id: str | None = None):
+                    lookups.append((item_id, user_id))
+                    return real_queue_item(item_id, user_id=user_id)
+
+                with patch.object(self.store, "queue_item", side_effect=recording_queue_item):
+                    response = self.client.post(path, json=payload, headers=self.user_b_headers)
+
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(lookups, [(queue_a, "user-b")])
+                self.assertEqual(self.store.tables, initial_tables)
+                self.assertEqual(self.store.locked, initial_lock)
+
     def test_user_b_cannot_read_or_delete_user_a_conversation(self) -> None:
         resources = self._create_resources_for_both_users()
 
@@ -753,9 +856,11 @@ class TenantIsolationTests(unittest.TestCase):
         run_b = {**run_a, "userId": "user-b", "message": "Owner B overwrite."}
 
         self.store.upsert_queue_item(queue_a)
-        self.store.upsert_queue_item(queue_b)
+        with self.assertRaisesRegex(RuntimeError, "owner conflict"):
+            self.store.upsert_queue_item(queue_b)
         self.store.upsert_run(run_a)
-        self.store.upsert_run(run_b)
+        with self.assertRaisesRegex(RuntimeError, "owner conflict"):
+            self.store.upsert_run(run_b)
 
         self.assertEqual(self.store.queue_item("shared-queue", user_id="user-a")["text"], queue_a["text"])
         self.assertIsNone(self.store.queue_item("shared-queue", user_id="user-b"))

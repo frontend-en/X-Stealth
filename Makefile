@@ -62,8 +62,10 @@ help:
 	@echo "  make prod-first-deploy  Upload source to VPS and start the complete stack"
 	@echo ""
 	@echo "Verification:"
-	@echo "  make verify             Run backend compile, frontend build, compose config"
+	@echo "  make verify             Run backend compile/tests, frontend build, compose config"
 	@echo "  make backend-compile    Compile backend Python modules"
+	@echo "  make backend-tests      Run the complete backend unit suite"
+	@echo "  make backend-postgres-integration  Run the opt-in real PostgreSQL gate"
 	@echo "  make frontend-build     Build frontend assets"
 	@echo ""
 
@@ -77,9 +79,16 @@ env-prod:
 require-prod-env:
 	@test -f "$(PROD_ENV)" || { echo "Missing $(PROD_ENV). Run make env-prod and review it first." >&2; exit 1; }
 
-.PHONY: backend-compile frontend-build local-config verify
+.PHONY: backend-compile backend-tests backend-postgres-integration frontend-build local-config verify
 backend-compile:
 	cd backend && python -m compileall src
+
+backend-tests:
+	cd backend && python -m unittest discover -s tests -v
+
+backend-postgres-integration:
+	@test -n "$$TEST_POSTGRES_DSN" || { echo "TEST_POSTGRES_DSN must point to a disposable PostgreSQL 16 database" >&2; exit 1; }
+	cd backend && python -m unittest tests.test_postgres_integration -v
 
 frontend-build:
 	npm --prefix frontend run build
@@ -87,7 +96,7 @@ frontend-build:
 local-config: env-local
 	$(LOCAL_COMPOSE) config
 
-verify: backend-compile frontend-build local-config
+verify: backend-compile backend-tests frontend-build local-config
 
 .PHONY: local-build local-rebuild local-up local-down local-restart local-logs local-ps local-health local-bot local-db-shell
 local-build: env-local

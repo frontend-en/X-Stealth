@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from src.api.schemas import Artifact, RunDetail, RunRecord, RunStatus
 from src.config import Settings
@@ -57,7 +58,7 @@ class RunService:
         item = self.queue_service.get_item(queue_item_id)
         now = self._now()
         run = RunRecord(
-            id=self._make_run_id(now),
+            id=self._make_run_id(),
             queueItemId=queue_item_id,
             mode="dry_run",
             status="completed",
@@ -135,7 +136,7 @@ class RunService:
         item = self.queue_service.get_item(queue_item_id)
         now = self._now()
         run = RunRecord(
-            id=self._make_run_id(now),
+            id=self._make_run_id(),
             queueItemId=queue_item_id,
             mode="publish",
             status="queued",
@@ -260,8 +261,8 @@ class RunService:
         return datetime.now(timezone.utc)
 
     @staticmethod
-    def _make_run_id(now: datetime) -> str:
-        return f"run-{now.strftime('%Y%m%d-%H%M%S-%f')}"
+    def _make_run_id() -> str:
+        return f"run-{uuid4().hex}"
 
     def _has_successful_dry_run(self, item) -> bool:
         if not item.dryRunId:
