@@ -63,6 +63,15 @@ class SchedulerWorkerTests(unittest.TestCase):
 
             worker.run_service.start_publish.assert_called_once_with("due")
 
+    def test_worker_refuses_to_start_when_owner_bootstrap_fails(self) -> None:
+        class RefusingStore(InMemoryStore):
+            def bootstrap(self, _legacy_owner_x_user_id: str | None) -> None:
+                raise RuntimeError("LEGACY_OWNER_X_USER_ID is required")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+                SchedulerWorker(self._settings(Path(temp_dir)), RefusingStore())
+
     def test_respects_publish_interval(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

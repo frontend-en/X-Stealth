@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -79,7 +81,29 @@ def _cors_origins() -> list[str]:
     return sorted(local_origins | configured_origins)
 
 
-app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0")
+def _bootstrap_store(settings: Settings) -> PostgresStore:
+    store = PostgresStore(settings.database_url)
+    store.bootstrap(settings.legacy_owner_x_user_id)
+    return store
+
+
+def _application_store(application: FastAPI, settings: Settings) -> PostgresStore:
+    cached = getattr(application.state, "store", None)
+    if cached is not None:
+        return cached
+    store = _bootstrap_store(settings)
+    application.state.store = store
+    return store
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Finish ownership migration before the ASGI server accepts requests."""
+    _application_store(application, load_settings())
+    yield
+
+
+app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0", lifespan=lifespan)
 AUTH_COOKIE_NAME = "x_autoposter_session"
 PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
 app.state.dashboard_auth = DashboardAuth()
@@ -117,12 +141,7 @@ async def require_dashboard_session(request: Request, call_next):
         return await call_next(request)
 
     settings = load_settings()
-    store = getattr(app.state, "store", None)
-    if store is None:
-        store = PostgresStore(settings.database_url)
-        store.ensure_schema()
-        store.migrate_legacy_owner(settings.legacy_owner_x_user_id)
-        app.state.store = store
+    store = _application_store(app, settings)
     user = XOAuthService(settings, store).session_user(request.cookies.get(AUTH_COOKIE_NAME))
     if user:
         request.state.current_user = user
@@ -154,11 +173,7 @@ def require_password_session(request: Request, auth: DashboardAuth) -> None:
 
 
 def get_store(settings: Annotated[Settings, Depends(get_settings)]) -> PostgresStore:
-    if not hasattr(app.state, "store"):
-        store = PostgresStore(settings.database_url)
-        store.ensure_schema()
-        app.state.store = store
-    return app.state.store
+    return _application_store(app, settings)
 
 
 def get_current_user(request: Request) -> dict:

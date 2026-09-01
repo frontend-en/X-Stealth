@@ -22,7 +22,7 @@ class SchedulerWorker:
         self.settings = settings
         self.store = store
         if self.store is not None:
-            self.store.ensure_schema()
+            self.store.bootstrap(settings.legacy_owner_x_user_id)
         self.queue_service = QueueService(self.store)
         self.run_service = RunService(settings, self.queue_service, ArtifactService(settings), store=self.store)
         self.log = logger.bind(component="scheduler")

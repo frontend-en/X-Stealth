@@ -16,6 +16,7 @@ async def async_main() -> int:
     settings = load_settings()
     setup_logging(settings.log_level, settings.logs_dir)
     store = PostgresStore(settings.database_url)
+    store.bootstrap(settings.legacy_owner_x_user_id)
     report = await TrendRadarService(settings, store).run_today()
     logger.info("Trend Radar finished", report_date=report.reportDate, status=report.status)
     return 0 if report.status in {"completed", "insufficient_data"} else 1

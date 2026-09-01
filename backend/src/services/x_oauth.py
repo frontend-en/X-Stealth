@@ -91,7 +91,7 @@ class XOAuthService:
             raise XOAuthError("X authorization was cancelled or rejected.")
         if not state or not code:
             raise XOAuthError("X did not return a complete authorization response.")
-        transaction = self._find("oauth_transactions", "stateHash", _sha256(state))
+        transaction = self.store.auth_oauth_transaction_by_state_hash(_sha256(state))
         if not transaction or transaction.get("usedAt"):
             raise XOAuthError("OAuth state is invalid or has already been used.")
         expires = datetime.fromisoformat(transaction["expiresAt"])
@@ -142,7 +142,7 @@ class XOAuthService:
     def session_user(self, token: str | None) -> dict[str, Any] | None:
         if not token:
             return None
-        session = self._find("auth_sessions", "tokenHash", _sha256(token))
+        session = self.store.auth_session_by_token_hash(_sha256(token))
         if not session or datetime.fromisoformat(session["expiresAt"]) <= _now():
             return None
         return self.store.get("users", session["userId"])
@@ -150,7 +150,7 @@ class XOAuthService:
     def revoke_session(self, token: str | None) -> None:
         if not token:
             return
-        session = self._find("auth_sessions", "tokenHash", _sha256(token))
+        session = self.store.auth_session_by_token_hash(_sha256(token))
         if session:
             session["expiresAt"] = _now().isoformat()
             self.store.upsert("auth_sessions", session)
@@ -158,13 +158,11 @@ class XOAuthService:
     def list_accounts(self, user_id: str) -> list[dict[str, Any]]:
         return [
             self._public_account(account)
-            for account in self.store.list("x_accounts")
-            if account.get("userId") == user_id
+            for account in self.store.x_accounts(user_id=user_id)
         ]
 
     def account_for_user(self, user_id: str, account_id: str) -> dict[str, Any] | None:
-        account = self.store.get("x_accounts", account_id)
-        return account if account and account.get("userId") == user_id else None
+        return self.store.x_account(account_id, user_id=user_id)
 
     def disconnect(self, user_id: str, account_id: str) -> None:
         account = self.account_for_user(user_id, account_id)
@@ -213,7 +211,7 @@ class XOAuthService:
         return account
 
     def _upsert_user(self, profile: dict[str, str]) -> dict[str, Any]:
-        existing = self._find("users", "xUserId", profile["id"])
+        existing = self.store.auth_user_by_x_user_id(profile["id"])
         user = {
             "id": existing["id"] if existing else f"user-{profile['id']}",
             "xUserId": profile["id"],
@@ -225,7 +223,7 @@ class XOAuthService:
         return user
 
     def _save_account(self, user_id: str, profile: dict[str, str], token: dict[str, Any]) -> None:
-        existing = self._find("x_accounts", "xUserId", profile["id"])
+        existing = self.store.auth_x_account_by_x_user_id(profile["id"])
         if existing and existing.get("userId") != user_id and existing.get("status") == "active":
             raise XOAuthError("This X account is already connected to another user.")
         now = _now()
@@ -315,6 +313,3 @@ class XOAuthService:
     @staticmethod
     def _public_account(account: dict[str, Any]) -> dict[str, Any]:
         return {key: account[key] for key in ("id", "xUserId", "username", "name", "status", "connectedAt")}
-
-    def _find(self, table: str, key: str, value: str) -> dict[str, Any] | None:
-        return next((item for item in self.store.list(table) if item.get(key) == value), None)

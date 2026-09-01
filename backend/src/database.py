@@ -25,10 +25,11 @@ TENANT_STATE_TABLES = frozenset(
         "pipeline_agent_configs",
         "trend_reports",
         "artifact_records",
+        "x_accounts",
     }
 )
 SYSTEM_STATE_TABLES = frozenset(
-    {"users", "auth_sessions", "oauth_transactions", "x_accounts"}
+    {"users", "auth_sessions", "oauth_transactions"}
 )
 STATE_TABLES = TENANT_STATE_TABLES | SYSTEM_STATE_TABLES
 
@@ -40,245 +41,320 @@ class PostgresStore:
         self.database_url = database_url
         self._schema_ready = False
 
-    def ensure_schema(self) -> None:
-        """Create the additive schema needed before the legacy-owner migration."""
+    def bootstrap(self, legacy_owner_x_user_id: str | None) -> None:
+        """Apply schema and ownership migration atomically before the store is cached."""
         if self._schema_ready:
             return
         with self._connect() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                CREATE TABLE IF NOT EXISTS queue_items (
-                    id TEXT PRIMARY KEY,
-                    payload JSONB NOT NULL,
-                    created_at TIMESTAMPTZ,
-                    updated_at TIMESTAMPTZ,
-                    status TEXT NOT NULL,
-                    scheduled_for TIMESTAMPTZ,
-                    user_id TEXT,
-                    x_account_id TEXT
-                );
-                CREATE INDEX IF NOT EXISTS queue_items_created_at_idx ON queue_items (created_at DESC);
-                CREATE INDEX IF NOT EXISTS queue_items_due_idx ON queue_items (status, scheduled_for);
-
-                CREATE TABLE IF NOT EXISTS runs (
-                    id TEXT PRIMARY KEY,
-                    queue_item_id TEXT,
-                    payload JSONB NOT NULL,
-                    started_at TIMESTAMPTZ,
-                    status TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    user_id TEXT,
-                    x_account_id TEXT
-                );
-                CREATE INDEX IF NOT EXISTS runs_queue_item_idx ON runs (queue_item_id, started_at DESC);
-                CREATE INDEX IF NOT EXISTS runs_publish_idx ON runs (mode, status, started_at DESC);
-
-                CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-                CREATE UNIQUE INDEX IF NOT EXISTS users_x_user_id_idx ON users ((payload->>'xUserId'));
-                CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-                CREATE INDEX IF NOT EXISTS auth_sessions_token_hash_idx ON auth_sessions ((payload->>'tokenHash'));
-                CREATE TABLE IF NOT EXISTS oauth_transactions (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-                CREATE INDEX IF NOT EXISTS oauth_transactions_state_hash_idx ON oauth_transactions ((payload->>'stateHash'));
-                CREATE TABLE IF NOT EXISTS x_accounts (id TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-                CREATE UNIQUE INDEX IF NOT EXISTS x_accounts_x_user_id_active_idx ON x_accounts ((payload->>'xUserId')) WHERE (payload->>'status') = 'active';
-
-                CREATE TABLE IF NOT EXISTS agent_events (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    event_time TIMESTAMPTZ NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS funnel_events (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    event_time TIMESTAMPTZ NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    session_number INTEGER NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    deleted_at TIMESTAMPTZ
-                );
-                CREATE SEQUENCE IF NOT EXISTS conversation_session_number_seq;
-                CREATE INDEX IF NOT EXISTS conversations_updated_idx ON conversations (updated_at DESC);
-                CREATE TABLE IF NOT EXISTS chat_messages (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-                    payload JSONB NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS chat_messages_conversation_idx ON chat_messages (conversation_id, created_at);
-                CREATE TABLE IF NOT EXISTS pipeline_runs (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-                    payload JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    status TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS pipeline_runs_conversation_idx ON pipeline_runs (conversation_id, updated_at DESC);
-                CREATE TABLE IF NOT EXISTS pipeline_agent_configs (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS pipeline_agent_configs_updated_idx ON pipeline_agent_configs (updated_at DESC);
-                CREATE TABLE IF NOT EXISTS trend_reports (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    report_date DATE NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    status TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS trend_reports_created_idx ON trend_reports (created_at DESC);
-                CREATE TABLE IF NOT EXISTS artifact_records (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    artifact_type TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS publish_locks (
-                    name TEXT PRIMARY KEY,
-                    acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                DROP TABLE IF EXISTS legacy_imports;
-                """
-            )
-            for table in TENANT_STATE_TABLES:
-                cursor.execute(
-                    f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS user_id TEXT"
-                )
-            cursor.execute("ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS x_account_id TEXT")
-            cursor.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS x_account_id TEXT")
-
-            # Old constraints were global. Primary IDs deliberately remain globally
-            # unique, while business uniqueness is now owner-local.
-            cursor.execute(
-                "ALTER TABLE conversations DROP CONSTRAINT IF EXISTS conversations_session_number_key"
-            )
-            cursor.execute(
-                "ALTER TABLE trend_reports DROP CONSTRAINT IF EXISTS trend_reports_report_date_key"
-            )
-            cursor.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS conversations_user_session_idx "
-                "ON conversations (user_id, session_number)"
-            )
-            cursor.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS trend_reports_user_date_idx "
-                "ON trend_reports (user_id, report_date)"
-            )
-            for table in TENANT_STATE_TABLES:
-                cursor.execute(
-                    f"CREATE INDEX IF NOT EXISTS {table}_user_id_idx "
-                    f"ON {table} (user_id, id)"
-                )
-                cursor.execute(
-                    f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_user_id_id_idx ON {table} (user_id, id)"
-                )
-
-            cursor.execute(
-                "INSERT INTO schema_migrations (version) VALUES ('001_postgresql_state') ON CONFLICT DO NOTHING"
-            )
-            cursor.execute(
-                "INSERT INTO schema_migrations (version) VALUES ('002_remove_legacy_file_storage') ON CONFLICT DO NOTHING"
-            )
-            cursor.execute(
-                "INSERT INTO schema_migrations (version) VALUES ('003_pipeline_agent_configs') ON CONFLICT DO NOTHING"
-            )
+            self._create_additive_schema(cursor)
+            self._apply_tenant_ownership(cursor, legacy_owner_x_user_id)
         self._schema_ready = True
 
-    def ensure_trend_reports_schema(self) -> None:
-        """Apply the additive Trend Radar table independently of a warmed schema cache."""
-        with self._connect() as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trend_reports (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT,
-                    payload JSONB NOT NULL,
-                    report_date DATE NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    status TEXT NOT NULL
-                );
-                ALTER TABLE trend_reports ADD COLUMN IF NOT EXISTS user_id TEXT;
-                ALTER TABLE trend_reports DROP CONSTRAINT IF EXISTS trend_reports_report_date_key;
-                CREATE INDEX IF NOT EXISTS trend_reports_created_idx ON trend_reports (created_at DESC);
-                CREATE INDEX IF NOT EXISTS trend_reports_user_id_idx ON trend_reports (user_id, id);
-                CREATE UNIQUE INDEX IF NOT EXISTS trend_reports_user_id_id_idx ON trend_reports (user_id, id);
-                CREATE UNIQUE INDEX IF NOT EXISTS trend_reports_user_date_idx ON trend_reports (user_id, report_date);
-                """
-            )
+    def ensure_schema(self) -> None:
+        """Bootstrap an empty/already-migrated database without a legacy owner."""
+        self.bootstrap(None)
 
     def migrate_legacy_owner(self, x_user_id: str | None) -> None:
-        """Assign every ownerless business row, then make ownership non-nullable."""
+        """Compatibility entry point for callers that explicitly run owner migration."""
+        self.bootstrap(x_user_id)
+
+    def ensure_trend_reports_schema(self) -> None:
+        """Trend Radar uses the same atomic application schema bootstrap."""
         self.ensure_schema()
-        with self._connect() as connection, connection.cursor() as cursor:
-            legacy_checks = " OR ".join(
-                f"EXISTS (SELECT 1 FROM {table} WHERE user_id IS NULL)"
-                for table in sorted(TENANT_STATE_TABLES)
-            )
-            cursor.execute(f"SELECT {legacy_checks} AS has_legacy")
-            has_legacy = bool(cursor.fetchone()["has_legacy"])
-            normalized_x_user_id = x_user_id.strip() if x_user_id else ""
-            if has_legacy and not normalized_x_user_id:
-                raise RuntimeError(
-                    "LEGACY_OWNER_X_USER_ID is required before migrating shared legacy data."
-                )
 
-            if has_legacy:
-                user_id = f"user-{normalized_x_user_id}"
-                cursor.execute(
-                    "INSERT INTO users (id, payload) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
-                    (
-                        user_id,
-                        Jsonb(
-                            {
-                                "id": user_id,
-                                "xUserId": normalized_x_user_id,
-                                "username": "legacy-owner",
-                                "name": "Legacy owner",
-                            }
-                        ),
-                    ),
-                )
-                for table in sorted(TENANT_STATE_TABLES):
-                    cursor.execute(
-                        f"UPDATE {table} SET user_id = %s, "
-                        "payload = payload || jsonb_build_object('userId', %s::text) "
-                        "WHERE user_id IS NULL",
-                        (user_id, user_id),
-                    )
+    @staticmethod
+    def _create_additive_schema(cursor) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS queue_items (
+                id TEXT PRIMARY KEY,
+                payload JSONB NOT NULL,
+                created_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ,
+                status TEXT NOT NULL,
+                scheduled_for TIMESTAMPTZ,
+                user_id TEXT,
+                x_account_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS queue_items_created_at_idx
+                ON queue_items (created_at DESC);
+            CREATE INDEX IF NOT EXISTS queue_items_due_idx
+                ON queue_items (status, scheduled_for);
 
-            for table in sorted(TENANT_STATE_TABLES):
-                cursor.execute(f"ALTER TABLE {table} ALTER COLUMN user_id SET NOT NULL")
-                cursor.execute(
-                    f"""
-                    DO $tenant_owner$
-                    BEGIN
-                        ALTER TABLE {table}
-                            ADD CONSTRAINT {table}_user_id_nonempty
-                            CHECK (btrim(user_id) <> '');
-                    EXCEPTION WHEN duplicate_object THEN
-                        NULL;
-                    END
-                    $tenant_owner$
-                    """
-                )
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                queue_item_id TEXT,
+                payload JSONB NOT NULL,
+                started_at TIMESTAMPTZ,
+                status TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                user_id TEXT,
+                x_account_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS runs_queue_item_idx
+                ON runs (queue_item_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS runs_publish_idx
+                ON runs (mode, status, started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS users_x_user_id_idx
+                ON users ((payload->>'xUserId'));
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                id TEXT PRIMARY KEY,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS auth_sessions_token_hash_idx
+                ON auth_sessions ((payload->>'tokenHash'));
+            CREATE TABLE IF NOT EXISTS oauth_transactions (
+                id TEXT PRIMARY KEY,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS oauth_transactions_state_hash_idx
+                ON oauth_transactions ((payload->>'stateHash'));
+            CREATE TABLE IF NOT EXISTS x_accounts (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_events (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                event_time TIMESTAMPTZ NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS funnel_events (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                event_time TIMESTAMPTZ NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                session_number INTEGER NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL,
+                deleted_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS conversation_session_counters (
+                user_id TEXT PRIMARY KEY,
+                last_value INTEGER NOT NULL CHECK (last_value >= 1)
+            );
+            CREATE INDEX IF NOT EXISTS conversations_updated_idx
+                ON conversations (updated_at DESC);
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                conversation_id TEXT NOT NULL
+                    REFERENCES conversations(id) ON DELETE CASCADE,
+                payload JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS chat_messages_conversation_idx
+                ON chat_messages (conversation_id, created_at);
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                conversation_id TEXT NOT NULL
+                    REFERENCES conversations(id) ON DELETE CASCADE,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pipeline_runs_conversation_idx
+                ON pipeline_runs (conversation_id, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS pipeline_agent_configs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pipeline_agent_configs_updated_idx
+                ON pipeline_agent_configs (updated_at DESC);
+            CREATE TABLE IF NOT EXISTS trend_reports (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                report_date DATE NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS trend_reports_created_idx
+                ON trend_reports (created_at DESC);
+            CREATE TABLE IF NOT EXISTS artifact_records (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                payload JSONB NOT NULL,
+                artifact_type TEXT NOT NULL,
+                path TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS publish_locks (
+                name TEXT PRIMARY KEY,
+                acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            DROP TABLE IF EXISTS legacy_imports;
+            """
+        )
+        for table in TENANT_STATE_TABLES:
             cursor.execute(
-                "INSERT INTO schema_migrations (version) VALUES ('004_tenant_ownership') ON CONFLICT DO NOTHING"
+                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS user_id TEXT"
             )
+        cursor.execute(
+            "ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS x_account_id TEXT"
+        )
+        cursor.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS x_account_id TEXT")
+        cursor.execute(
+            """
+            INSERT INTO schema_migrations (version)
+            VALUES ('001_postgresql_state'), ('002_remove_legacy_file_storage'),
+                   ('003_pipeline_agent_configs')
+            ON CONFLICT DO NOTHING
+            """
+        )
+
+    @staticmethod
+    def _apply_tenant_ownership(cursor, x_user_id: str | None) -> None:
+        ownerless = "(user_id IS NULL OR btrim(user_id) = '')"
+        cursor.execute(
+            """
+            UPDATE x_accounts
+            SET user_id = NULLIF(btrim(payload->>'userId'), '')
+            WHERE (user_id IS NULL OR btrim(user_id) = '')
+              AND NULLIF(btrim(payload->>'userId'), '') IS NOT NULL
+            """
+        )
+        legacy_checks = " OR ".join(
+            f"EXISTS (SELECT 1 FROM {table} WHERE {ownerless})"
+            for table in sorted(TENANT_STATE_TABLES)
+        )
+        cursor.execute(f"SELECT {legacy_checks} AS has_legacy")
+        has_legacy = bool(cursor.fetchone()["has_legacy"])
+        normalized_x_user_id = x_user_id.strip() if x_user_id else ""
+        if has_legacy and not normalized_x_user_id:
+            raise RuntimeError(
+                "LEGACY_OWNER_X_USER_ID is required before migrating shared legacy data."
+            )
+
+        if has_legacy:
+            user_id = f"user-{normalized_x_user_id}"
+            cursor.execute(
+                "INSERT INTO users (id, payload) VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING",
+                (
+                    user_id,
+                    Jsonb(
+                        {
+                            "id": user_id,
+                            "xUserId": normalized_x_user_id,
+                            "username": "legacy-owner",
+                            "name": "Legacy owner",
+                        }
+                    ),
+                ),
+            )
+            for table in sorted(TENANT_STATE_TABLES):
+                cursor.execute(
+                    f"UPDATE {table} SET user_id = %s, "
+                    "payload = payload || jsonb_build_object('userId', %s::text) "
+                    f"WHERE {ownerless}",
+                    (user_id, user_id),
+                )
+
+        cursor.execute(
+            """
+            INSERT INTO conversation_session_counters (user_id, last_value)
+            SELECT user_id, MAX(session_number)
+            FROM conversations
+            GROUP BY user_id
+            ON CONFLICT (user_id) DO UPDATE
+            SET last_value = GREATEST(
+                conversation_session_counters.last_value,
+                EXCLUDED.last_value
+            )
+            """
+        )
+
+        for table in sorted(TENANT_STATE_TABLES):
+            cursor.execute(
+                f"ALTER TABLE {table} "
+                f"DROP CONSTRAINT IF EXISTS {table}_user_id_nonempty"
+            )
+            cursor.execute(
+                f"ALTER TABLE {table} ALTER COLUMN user_id SET NOT NULL"
+            )
+            cursor.execute(
+                f"ALTER TABLE {table} "
+                f"ADD CONSTRAINT {table}_user_id_nonempty "
+                "CHECK (btrim(user_id) <> '')"
+            )
+            cursor.execute(
+                f"ALTER TABLE {table} "
+                f"DROP CONSTRAINT IF EXISTS {table}_user_id_id_idx"
+            )
+            cursor.execute(f"DROP INDEX IF EXISTS {table}_user_id_idx")
+            cursor.execute(f"DROP INDEX IF EXISTS {table}_user_id_id_idx")
+            cursor.execute(
+                f"CREATE UNIQUE INDEX {table}_user_id_id_idx "
+                f"ON {table} (user_id, id)"
+            )
+
+        cursor.execute(
+            "ALTER TABLE conversations "
+            "DROP CONSTRAINT IF EXISTS conversations_session_number_key"
+        )
+        cursor.execute(
+            "ALTER TABLE conversations "
+            "DROP CONSTRAINT IF EXISTS conversations_user_session_idx"
+        )
+        cursor.execute("DROP INDEX IF EXISTS conversations_user_session_idx")
+        cursor.execute(
+            "CREATE UNIQUE INDEX conversations_user_session_idx "
+            "ON conversations (user_id, session_number)"
+        )
+        cursor.execute(
+            "ALTER TABLE trend_reports "
+            "DROP CONSTRAINT IF EXISTS trend_reports_report_date_key"
+        )
+        cursor.execute(
+            "ALTER TABLE trend_reports "
+            "DROP CONSTRAINT IF EXISTS trend_reports_user_date_idx"
+        )
+        cursor.execute("DROP INDEX IF EXISTS trend_reports_user_date_idx")
+        cursor.execute(
+            "CREATE UNIQUE INDEX trend_reports_user_date_idx "
+            "ON trend_reports (user_id, report_date)"
+        )
+        cursor.execute(
+            "ALTER TABLE x_accounts "
+            "DROP CONSTRAINT IF EXISTS x_accounts_x_user_id_active_idx"
+        )
+        cursor.execute("DROP INDEX IF EXISTS x_accounts_x_user_id_active_idx")
+        cursor.execute(
+            "CREATE UNIQUE INDEX x_accounts_x_user_id_active_idx "
+            "ON x_accounts ((payload->>'xUserId')) "
+            "WHERE (payload->>'status') = 'active'"
+        )
+        cursor.execute(
+            """
+            INSERT INTO schema_migrations (version)
+            VALUES ('004_tenant_ownership'),
+                   ('005_tenant_ownership_hardening')
+            ON CONFLICT DO NOTHING
+            """
+        )
 
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
         user_id = self._require_user_id(payload.get("userId"))
@@ -369,6 +445,45 @@ class PostgresStore:
                 params.append(limit)
             cursor.execute(query, params)
             return [row["payload"] for row in cursor.fetchall()]
+
+    def x_accounts(self, *, user_id: str) -> list[dict[str, Any]]:
+        """Return only X accounts owned by one authenticated user."""
+        owner = self._require_user_id(user_id)
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT payload FROM x_accounts WHERE user_id = %s ORDER BY id",
+                (owner,),
+            )
+            return [row["payload"] for row in cursor.fetchall()]
+
+    def x_account(self, account_id: str, *, user_id: str) -> dict[str, Any] | None:
+        """Return one X account only when its persisted owner matches."""
+        owner = self._require_user_id(user_id)
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT payload FROM x_accounts WHERE id = %s AND user_id = %s",
+                (account_id, owner),
+            )
+            row = cursor.fetchone()
+            return row["payload"] if row else None
+
+    def auth_oauth_transaction_by_state_hash(self, state_hash: str) -> dict[str, Any] | None:
+        """Internal OAuth callback lookup; no authenticated owner exists yet."""
+        return self._auth_payload_lookup("oauth_transactions", "stateHash", state_hash)
+
+    def auth_session_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        """Internal session lookup; resolves the owner from an opaque cookie hash."""
+        return self._auth_payload_lookup("auth_sessions", "tokenHash", token_hash)
+
+    def auth_user_by_x_user_id(self, x_user_id: str) -> dict[str, Any] | None:
+        """Internal login lookup used before the application user ID is known."""
+        return self._auth_payload_lookup("users", "xUserId", x_user_id)
+
+    def auth_x_account_by_x_user_id(self, x_user_id: str) -> dict[str, Any] | None:
+        """Internal OAuth callback-only cross-tenant account lookup."""
+        return self._auth_payload_lookup("x_accounts", "xUserId", x_user_id)
 
     def claim_publish_lock(self) -> bool:
         self.ensure_schema()
@@ -484,11 +599,30 @@ class PostgresStore:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "SELECT COALESCE(MAX(session_number), 0) + 1 AS value "
-                "FROM conversations WHERE user_id = %s",
+                """
+                INSERT INTO conversation_session_counters (user_id, last_value)
+                VALUES (%s, 1)
+                ON CONFLICT (user_id) DO UPDATE
+                SET last_value = conversation_session_counters.last_value + 1
+                RETURNING last_value AS value
+                """,
                 (owner,),
             )
             return int(cursor.fetchone()["value"])
+
+    def _auth_payload_lookup(
+        self, table: str, payload_key: str, value: str
+    ) -> dict[str, Any] | None:
+        if table not in {"oauth_transactions", "auth_sessions", "users", "x_accounts"}:
+            raise ValueError(f"Unsupported internal auth lookup table: {table}")
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT payload FROM {table} WHERE payload->>%s = %s LIMIT 1",
+                (payload_key, value),
+            )
+            row = cursor.fetchone()
+            return row["payload"] if row else None
 
     def _connect(self):
         return psycopg.connect(self.database_url, row_factory=dict_row)

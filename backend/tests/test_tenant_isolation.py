@@ -22,6 +22,7 @@ from src.api.app import (  # noqa: E402
     get_artifact_service,
     get_pipeline_orchestrator,
     get_settings,
+    get_store,
     get_trend_radar_service,
 )
 from src.api.auth import DashboardAuth  # noqa: E402
@@ -75,11 +76,124 @@ class RecordingConnection:
 
 
 class PostgresTenantRepositoryTests(unittest.TestCase):
-    def _store(self, cursor: RecordingCursor) -> tuple[PostgresStore, RecordingConnection]:
+    def _store(
+        self, cursor: RecordingCursor, *, schema_ready: bool = True
+    ) -> tuple[PostgresStore, RecordingConnection]:
         store = PostgresStore("postgresql://unused")
-        store._schema_ready = True
+        store._schema_ready = schema_ready
         connection = RecordingConnection(cursor)
         return store, connection
+
+    def test_bootstrap_refuses_legacy_rows_before_caching_or_destructive_ddl(self) -> None:
+        cursor = RecordingCursor(one=[{"has_legacy": True}])
+        store, connection = self._store(cursor, schema_ready=False)
+
+        with patch.object(store, "_connect", return_value=connection):
+            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+                store.bootstrap(None)
+
+        queries = [query for query, _ in cursor.executions]
+        self.assertFalse(store._schema_ready)
+        self.assertFalse(any(query.startswith("DROP INDEX") for query in queries))
+        self.assertFalse(any("004_tenant_ownership" in query for query in queries))
+
+    def test_bootstrap_replaces_named_tenant_definitions_before_recording(self) -> None:
+        cursor = RecordingCursor(one=[{"has_legacy": False}])
+        store, connection = self._store(cursor, schema_ready=False)
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.bootstrap(None)
+
+        queries = [query for query, _ in cursor.executions]
+        drop_position = next(
+            index
+            for index, query in enumerate(queries)
+            if "DROP INDEX IF EXISTS conversations_user_session_idx" in query
+        )
+        create_position = next(
+            index
+            for index, query in enumerate(queries)
+            if "CREATE UNIQUE INDEX conversations_user_session_idx" in query
+        )
+        record_position = next(
+            index for index, query in enumerate(queries) if "005_tenant_ownership_hardening" in query
+        )
+        self.assertLess(drop_position, create_position)
+        self.assertLess(create_position, record_position)
+        self.assertTrue(
+            any(
+                "DROP CONSTRAINT IF EXISTS conversations_user_id_nonempty" in query
+                for query in queries
+            )
+        )
+
+    def test_blank_legacy_owners_are_detected_and_backfilled(self) -> None:
+        cursor = RecordingCursor(one=[{"has_legacy": True}])
+        store, connection = self._store(cursor, schema_ready=False)
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.bootstrap("legacy-42")
+
+        scan_query = next(
+            query for query, _ in cursor.executions if query.startswith("SELECT EXISTS")
+        )
+        updates = [query for query, _ in cursor.executions if query.startswith("UPDATE ")]
+        self.assertIn("btrim(user_id) = ''", scan_query)
+        self.assertTrue(all("btrim(user_id) = ''" in query for query in updates))
+
+    def test_x_oauth_account_reads_bind_the_authenticated_owner(self) -> None:
+        cursor = RecordingCursor(one=[None], many=[[]])
+        store, connection = self._store(cursor)
+        service = XOAuthService(Settings(), store)
+
+        with patch.object(store, "_connect", return_value=connection):
+            self.assertEqual(service.list_accounts("user-a"), [])
+            self.assertIsNone(service.account_for_user("user-a", "account-a"))
+
+        account_queries = [
+            (query, parameters)
+            for query, parameters in cursor.executions
+            if "FROM x_accounts" in query
+        ]
+        self.assertEqual(len(account_queries), 2)
+        for query, parameters in account_queries:
+            with self.subTest(query=query):
+                self.assertIn("user_id = %s", query)
+                self.assertIn("user-a", parameters)
+
+    def test_cross_owner_upsert_conflict_cannot_overwrite_existing_payload(self) -> None:
+        cursor = RecordingCursor()
+        store, connection = self._store(cursor)
+        payload = {"id": "conversation-shared", "userId": "user-b"}
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.upsert(
+                "conversations",
+                payload,
+                session_number=1,
+                updated_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            )
+
+        query, parameters = cursor.executions[-1]
+        self.assertIn("WHERE conversations.user_id = EXCLUDED.user_id", query)
+        self.assertNotIn("user_id = EXCLUDED.user_id,", query)
+        self.assertEqual(parameters["user_id"], "user-b")
+
+    def test_session_number_allocator_is_atomic_and_owner_local(self) -> None:
+        cursor = RecordingCursor(one=[{"value": 1}, {"value": 2}])
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            first = store.next_conversation_session_number("user-a")
+            second = store.next_conversation_session_number("user-a")
+
+        self.assertEqual((first, second), (1, 2))
+        for query, parameters in cursor.executions:
+            with self.subTest(query=query):
+                self.assertIn("INSERT INTO conversation_session_counters", query)
+                self.assertIn("ON CONFLICT (user_id) DO UPDATE", query)
+                self.assertIn("RETURNING", query)
+                self.assertEqual(parameters, ("user-a",))
 
     def test_tenant_reads_reject_missing_or_blank_owner_before_querying(self) -> None:
         cursor = RecordingCursor()
@@ -142,7 +256,7 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
                 )
             )
         ]
-        self.assertEqual(len(owner_queries), 8)
+        self.assertEqual(len(owner_queries), 7)
         for query, parameters in owner_queries:
             with self.subTest(query=query):
                 self.assertIn("user_id = %s", query)
@@ -164,22 +278,24 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
 
     def test_legacy_rows_require_an_explicit_owner_before_any_update(self) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": True}])
-        store, connection = self._store(cursor)
+        store, connection = self._store(cursor, schema_ready=False)
 
         with patch.object(store, "_connect", return_value=connection):
             with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
-                store.migrate_legacy_owner(None)
+                store.bootstrap(None)
 
-        self.assertFalse(any(query.startswith("UPDATE ") for query, _ in cursor.executions))
+        self.assertFalse(
+            any("jsonb_build_object('userId'" in query for query, _ in cursor.executions)
+        )
 
     def test_legacy_migration_assigns_one_owner_and_makes_all_owner_columns_mandatory(
         self,
     ) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": True}])
-        store, connection = self._store(cursor)
+        store, connection = self._store(cursor, schema_ready=False)
 
         with patch.object(store, "_connect", return_value=connection):
-            store.migrate_legacy_owner("legacy-42")
+            store.bootstrap("legacy-42")
 
         owned_tables = {
             "queue_items",
@@ -192,6 +308,7 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
             "funnel_events",
             "agent_events",
             "artifact_records",
+            "x_accounts",
         }
         updated_tables = {
             query.split()[1]
@@ -199,7 +316,10 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
             if query.startswith("UPDATE ") and parameters == ("user-legacy-42", "user-legacy-42")
         }
         owner_updates = [
-            query for query, _ in cursor.executions if query.startswith("UPDATE ")
+            query
+            for query, parameters in cursor.executions
+            if query.startswith("UPDATE ")
+            and parameters == ("user-legacy-42", "user-legacy-42")
         ]
         mandatory_tables = {
             query.split()[2]
@@ -220,7 +340,7 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         self.assertEqual(nonempty_tables, owned_tables)
 
     def test_schema_registers_artifacts_and_tenant_unique_keys(self) -> None:
-        cursor = RecordingCursor()
+        cursor = RecordingCursor(one=[{"has_legacy": False}])
         store = PostgresStore("postgresql://unused")
         connection = RecordingConnection(cursor)
 
@@ -246,12 +366,48 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
             "funnel_events",
             "agent_events",
             "artifact_records",
+            "x_accounts",
         ):
             with self.subTest(table=table):
-                self.assertIn(f"{table}_user_id_idx ON {table} (user_id", applied_sql)
+                self.assertIn(
+                    f"{table}_user_id_id_idx ON {table} (user_id, id)",
+                    applied_sql,
+                )
 
     def test_blank_legacy_owner_setting_is_treated_as_absent(self) -> None:
         self.assertIsNone(Settings(legacy_owner_x_user_id="   ").legacy_owner_x_user_id)
+
+
+class ApplicationBootstrapTests(unittest.TestCase):
+    def test_health_first_request_cannot_cache_a_store_that_skipped_owner_migration(self) -> None:
+        class RefusingStore:
+            def __init__(self) -> None:
+                self.ensure_calls = 0
+                self.bootstrap_calls: list[str | None] = []
+
+            def ensure_schema(self) -> None:
+                self.ensure_calls += 1
+
+            def bootstrap(self, legacy_owner_x_user_id: str | None) -> None:
+                self.bootstrap_calls.append(legacy_owner_x_user_id)
+                raise RuntimeError("LEGACY_OWNER_X_USER_ID is required")
+
+        refusing_store = RefusingStore()
+        app.dependency_overrides[get_settings] = lambda: Settings()
+        if hasattr(app.state, "store"):
+            del app.state.store
+
+        try:
+            with patch("src.api.app.PostgresStore", return_value=refusing_store):
+                with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+                    TestClient(app).get("/api/v1/health")
+            self.assertEqual(refusing_store.bootstrap_calls, [None])
+            self.assertEqual(refusing_store.ensure_calls, 0)
+            self.assertFalse(hasattr(app.state, "store"))
+        finally:
+            app.dependency_overrides.pop(get_settings, None)
+            if hasattr(app.state, "store"):
+                del app.state.store
 
 
 def auth_headers(store, dashboard_auth, user_id: str, x_user_id: str) -> dict[str, str]:

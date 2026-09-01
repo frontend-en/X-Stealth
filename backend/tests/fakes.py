@@ -11,9 +11,13 @@ class InMemoryStore:
 
     def __init__(self) -> None:
         self.tables: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        self.conversation_session_counters: dict[str, int] = defaultdict(int)
         self.locked = False
 
     def ensure_schema(self) -> None:
+        return None
+
+    def bootstrap(self, _legacy_owner_x_user_id: str | None) -> None:
         return None
 
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
@@ -41,6 +45,29 @@ class InMemoryStore:
         if user_id:
             items = [item for item in items if item.get("userId") == user_id]
         return items if limit is None else items[:limit]
+
+    def x_accounts(self, *, user_id: str) -> list[dict[str, Any]]:
+        return [
+            item
+            for item in self.tables["x_accounts"].values()
+            if item.get("userId") == user_id
+        ]
+
+    def x_account(self, account_id: str, *, user_id: str) -> dict[str, Any] | None:
+        item = self.tables["x_accounts"].get(account_id)
+        return item if item and item.get("userId") == user_id else None
+
+    def auth_oauth_transaction_by_state_hash(self, state_hash: str) -> dict[str, Any] | None:
+        return self._payload_lookup("oauth_transactions", "stateHash", state_hash)
+
+    def auth_session_by_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        return self._payload_lookup("auth_sessions", "tokenHash", token_hash)
+
+    def auth_user_by_x_user_id(self, x_user_id: str) -> dict[str, Any] | None:
+        return self._payload_lookup("users", "xUserId", x_user_id)
+
+    def auth_x_account_by_x_user_id(self, x_user_id: str) -> dict[str, Any] | None:
+        return self._payload_lookup("x_accounts", "xUserId", x_user_id)
 
     def upsert(self, table: str, payload: dict[str, Any], **_: Any) -> None:
         self.tables[table][payload["id"]] = payload
@@ -73,8 +100,19 @@ class InMemoryStore:
         items = self.tables[table].values()
         return sum(1 for item in items if not user_id or item.get("userId") == user_id)
 
-    def next_conversation_session_number(self) -> int:
-        return max((item.get("sessionNumber", 0) for item in self.tables["conversations"].values()), default=0) + 1
+    def next_conversation_session_number(self, user_id: str | None = None) -> int:
+        counter_key = user_id or "__global__"
+        if not self.conversation_session_counters[counter_key]:
+            self.conversation_session_counters[counter_key] = max(
+                (
+                    item.get("sessionNumber", 0)
+                    for item in self.tables["conversations"].values()
+                    if user_id is None or item.get("userId") == user_id
+                ),
+                default=0,
+            )
+        self.conversation_session_counters[counter_key] += 1
+        return self.conversation_session_counters[counter_key]
 
     def claim_publish_lock(self) -> bool:
         if self.locked:
@@ -87,3 +125,9 @@ class InMemoryStore:
 
     def publish_locked(self) -> bool:
         return self.locked
+
+    def _payload_lookup(self, table: str, key: str, value: str) -> dict[str, Any] | None:
+        return next(
+            (item for item in self.tables[table].values() if item.get(key) == value),
+            None,
+        )
