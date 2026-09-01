@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from src.api.schemas import Artifact, RunDetail, RunRecord, RunStatus
 from src.config import Settings
-from src.publishers.base import Publisher
+from src.publishers.base import PublishArtifact, Publisher
 from src.publishers.x_publisher import XPublisher
 from src.services.funnel_service import FunnelService
 from src.services.quality_service import QualityService
@@ -193,6 +193,10 @@ class RunService:
         try:
             try:
                 result = await self.publisher.publish_once(item.text, user_id=item.userId, x_account_id=item.xAccountId)
+                artifacts = self._register_publish_artifacts(
+                    result.artifacts,
+                    item.userId or self.user_id,
+                )
                 if not result.success:
                     raise RuntimeError(result.message or "Publish run failed.")
             except Exception as exc:
@@ -215,7 +219,7 @@ class RunService:
                     "status": "completed",
                     "finishedAt": self._now(),
                     "message": result.message or "Publish run completed.",
-                    "artifacts": self._latest_artifacts(item.userId or self.user_id),
+                    "artifacts": artifacts,
                 }
             )
             self._append_run(completed)
@@ -228,6 +232,19 @@ class RunService:
         if service is None or service.user_id != user_id:
             service = ArtifactService(self.settings, self.store, user_id)
         return service.list_artifacts(limit=5)
+
+    def _register_publish_artifacts(
+        self,
+        outputs: tuple[PublishArtifact, ...],
+        user_id: str | None,
+    ) -> list[Artifact]:
+        service = self.artifact_service
+        if service is None or service.user_id != user_id:
+            service = ArtifactService(self.settings, self.store, user_id)
+        return [
+            service.register_artifact(output.path, output.type, created_at=output.created_at)
+            for output in outputs
+        ]
 
     def _funnel_service(self, item) -> FunnelService:
         return FunnelService(self.store, item.userId or self.user_id)

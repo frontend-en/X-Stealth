@@ -16,6 +16,7 @@ os.environ["AUTH_COOKIE_SECURE"] = "false"
 
 from src.agent.pipeline import PipelineOrchestrator, StageResult  # noqa: E402
 from src.agent.events import AgentEventWriter  # noqa: E402
+from src.agent.harness import AgentHarness  # noqa: E402
 from src.api.app import (  # noqa: E402
     AUTH_COOKIE_NAME,
     PASSWORD_GATE_COOKIE_NAME,
@@ -31,6 +32,8 @@ from src.api.schemas import PostCandidate, TrendReport  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.database import PostgresStore  # noqa: E402
 from src.services.artifact_service import ArtifactService  # noqa: E402
+from src.services.funnel_service import FunnelService  # noqa: E402
+from src.services.queue_service import QueueService  # noqa: E402
 from src.services.trend_radar import TrendRadarService  # noqa: E402
 from src.services.x_oauth import XOAuthService  # noqa: E402
 from tests.fakes import InMemoryStore  # noqa: E402
@@ -277,6 +280,20 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         self.assertNotIn("user_id =", query)
         self.assertEqual(parameters, (2,))
 
+    def test_queue_creation_allocates_a_global_id_without_any_unscoped_count_query(self) -> None:
+        """Catches authenticated queue ID allocation that queries all tenants."""
+        cursor = RecordingCursor()
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            item = QueueService(store, "user-a").create_item("Owner-scoped draft.")
+
+        self.assertTrue(item.id.startswith("queue-"))
+        self.assertFalse(any("COUNT(" in query for query, _ in cursor.executions))
+        query, parameters = cursor.executions[-1]
+        self.assertIn("INSERT INTO queue_items", query)
+        self.assertEqual(parameters["user_id"], "user-a")
+
     def test_legacy_rows_require_an_explicit_owner_before_any_update(self) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": True}])
         store, connection = self._store(cursor, schema_ready=False)
@@ -503,6 +520,23 @@ class TenantIsolationTests(unittest.TestCase):
             rows = list(csv.DictReader(io.StringIO(funnel.text)))
             self.assertEqual([row["postId"] for row in rows], [resources["queue_b"]])
 
+    def test_authenticated_queue_creation_works_with_fail_closed_store_and_unique_owner_ids(self) -> None:
+        """Catches an authenticated API path that performs an ownerless queue read for its ID."""
+        owner_a = self.client.post(
+            "/api/v1/queue",
+            json={"text": "Owner A safe draft."},
+            headers=self.user_a_headers,
+        )
+        owner_b = self.client.post(
+            "/api/v1/queue",
+            json={"text": "Owner B safe draft."},
+            headers=self.user_b_headers,
+        )
+
+        self.assertEqual(owner_a.status_code, 200)
+        self.assertEqual(owner_b.status_code, 200)
+        self.assertNotEqual(owner_a.json()["id"], owner_b.json()["id"])
+
     def test_user_b_cannot_read_or_change_user_a_queue_item(self) -> None:
         resources = self._create_resources_for_both_users()
 
@@ -604,6 +638,73 @@ class TenantIsolationTests(unittest.TestCase):
             service.register_artifact(outside_path, "trace")
         self.assertEqual(self.store.count("artifact_records", user_id="user-a"), 1)
 
+    def test_artifact_ids_do_not_collide_across_owners_or_filename_transforms(self) -> None:
+        """Catches filename-derived artifact IDs that overwrite another owner or filename."""
+        shared = self.settings.traces_dir / "shared.zip"
+        dotted = self.settings.traces_dir / "proof.one.zip"
+        underscored = self.settings.traces_dir / "proof__one.zip"
+        for path in (shared, dotted, underscored):
+            path.write_bytes(path.name.encode("utf-8"))
+        owner_a = ArtifactService(self.settings, self.store, "user-a")
+        owner_b = ArtifactService(self.settings, self.store, "user-b")
+
+        shared_a = owner_a.register_artifact(shared, "trace")
+        shared_b = owner_b.register_artifact(shared, "trace")
+        dotted_a = owner_a.register_artifact(dotted, "trace")
+        underscored_a = owner_a.register_artifact(underscored, "trace")
+        repeated_a = owner_a.register_artifact(shared, "trace")
+
+        self.assertEqual(len({shared_a.id, shared_b.id, dotted_a.id, underscored_a.id}), 4)
+        self.assertEqual(repeated_a.id, shared_a.id)
+        self.assertEqual({item.id for item in owner_a.list_artifacts()}, {shared_a.id, dotted_a.id, underscored_a.id})
+        self.assertEqual([item.id for item in owner_b.list_artifacts()], [shared_b.id])
+        self.assertIsNone(owner_a.resolve_artifact_path(shared_b.id))
+        self.assertIsNone(owner_b.resolve_artifact_path(shared_a.id))
+
+    def test_append_only_event_ids_remain_distinct_at_the_same_timestamp(self) -> None:
+        """Catches timestamp-only IDs that drop one owner's simultaneous audit/funnel event."""
+        fixed = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+
+        class FrozenDateTime:
+            @classmethod
+            def now(cls, _tz=None):
+                return fixed
+
+        with patch("src.agent.events.datetime", FrozenDateTime):
+            audit_a = AgentEventWriter(self.settings, self.store, "user-a").write(
+                "proposal_created", "Created."
+            )
+            audit_b = AgentEventWriter(self.settings, self.store, "user-b").write(
+                "proposal_created", "Created."
+            )
+        item_a = self._event_item("queue-a", "user-a")
+        item_b = self._event_item("queue-b", "user-b")
+        with patch("src.services.funnel_service.datetime", FrozenDateTime):
+            FunnelService(self.store, "user-a").log_event(item_a, status="dry_run_passed")
+            FunnelService(self.store, "user-b").log_event(item_b, status="dry_run_passed")
+
+        self.assertNotEqual(audit_a.id, audit_b.id)
+        self.assertEqual(self.store.count("agent_events", user_id="user-a"), 1)
+        self.assertEqual(self.store.count("agent_events", user_id="user-b"), 1)
+        self.assertEqual(self.store.count("funnel_events", user_id="user-a"), 1)
+        self.assertEqual(self.store.count("funnel_events", user_id="user-b"), 1)
+
+    def test_agent_harness_rejects_a_missing_store_even_with_an_explicit_writer(self) -> None:
+        """Catches a harness that defers a missing persistence dependency until an action writes."""
+        queue = QueueService(self.store, "user-a")
+        artifacts = ArtifactService(self.settings, self.store, "user-a")
+        writer = AgentEventWriter(self.settings, self.store, "user-a")
+
+        with self.assertRaisesRegex(ValueError, "store"):
+            AgentHarness(
+                self.settings,
+                queue,
+                object(),
+                artifacts,
+                event_writer=writer,
+                store=None,
+            )
+
     def _create_resources_for_both_users(self) -> dict[str, str]:
         self.store.upsert("x_accounts", self._x_account("account-a", "user-a", "x-user-a"))
         self.store.upsert("x_accounts", self._x_account("account-b", "user-b", "x-user-b"))
@@ -620,10 +721,10 @@ class TenantIsolationTests(unittest.TestCase):
         self._save_trend_report("trend-a", "2026-08-30", "user-a", datetime(2026, 9, 1, 10, tzinfo=timezone.utc))
         (self.settings.traces_dir / "user-a-proof.zip").write_bytes(b"safe test artifact")
         (self.settings.traces_dir / "user-b-proof.zip").write_bytes(b"safe test artifact")
-        ArtifactService(self.settings, self.store, "user-a").register_artifact(
+        artifact_a = ArtifactService(self.settings, self.store, "user-a").register_artifact(
             self.settings.traces_dir / "user-a-proof.zip", "trace"
         )
-        ArtifactService(self.settings, self.store, "user-b").register_artifact(
+        artifact_b = ArtifactService(self.settings, self.store, "user-b").register_artifact(
             self.settings.traces_dir / "user-b-proof.zip", "trace"
         )
 
@@ -638,9 +739,23 @@ class TenantIsolationTests(unittest.TestCase):
             "pipeline_run_b": pipeline_run_b,
             "trend_a": "trend-a",
             "trend_b": "trend-b",
-            "artifact_a": "trace-user-a-proof__zip",
-            "artifact_b": "trace-user-b-proof__zip",
+            "artifact_a": artifact_a.id,
+            "artifact_b": artifact_b.id,
         }
+
+    @staticmethod
+    def _event_item(item_id: str, user_id: str):
+        from src.api.schemas import QueueItem
+
+        return QueueItem(
+            id=item_id,
+            text="Safe event source.",
+            textLength=18,
+            status="draft",
+            risk="low",
+            source="test",
+            userId=user_id,
+        )
 
     def _create_queue_item(self, headers: dict[str, str], text: str) -> str:
         response = self.client.post("/api/v1/queue", json={"text": text}, headers=headers)

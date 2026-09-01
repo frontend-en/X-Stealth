@@ -8,12 +8,15 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.api.schemas import QueueItem, RunRecord
 from src.config import Settings
+from src.publishers.base import PublishArtifact, PublishResult
+from src.publishers.fake import FakePublisher
+from src.services.artifact_service import ArtifactService
 from src.scheduler_worker import SchedulerWorker
 from src.services.queue_service import QueueService
 from src.services.run_service import RunService
@@ -34,7 +37,7 @@ class SchedulerWorkerTests(unittest.TestCase):
         )
 
     @staticmethod
-    def _item(item_id: str, status: str, scheduled_for: datetime | None) -> QueueItem:
+    def _item(item_id: str, status: str, scheduled_for: datetime | None, user_id: str = "user-a") -> QueueItem:
         return QueueItem(
             id=item_id,
             text="A concise approved post.",
@@ -44,23 +47,50 @@ class SchedulerWorkerTests(unittest.TestCase):
             source="test",
             scheduledFor=scheduled_for,
             createdAt=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            userId=user_id,
         )
 
-    def test_starts_only_due_approved_item(self) -> None:
+    def test_scheduler_uses_only_explicit_cross_tenant_selection_then_owner_bound_services(self) -> None:
+        """Catches ownerless QueueService/RunService reads in the real scheduler cycle."""
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("src.scheduler_worker.PostgresStore", return_value=InMemoryStore()):
-                worker = SchedulerWorker(self._settings(Path(temp_dir)))
+            class OwnerAFailingStore(InMemoryStore):
+                def queue_item(self, item_id: str, user_id: str | None = None):
+                    if item_id == "due-a" and user_id == "user-a":
+                        raise RuntimeError("owner A read failed")
+                    return super().queue_item(item_id, user_id=user_id)
+
+            store = OwnerAFailingStore()
+            worker = SchedulerWorker(self._settings(Path(temp_dir)), store)
+            worker.publisher = FakePublisher()
             now = datetime(2026, 1, 2, tzinfo=timezone.utc)
-            due = self._item("due", "approved", now - timedelta(seconds=1))
-            future = self._item("future", "approved", now + timedelta(minutes=1))
-            unapproved = self._item("draft", "draft", now - timedelta(seconds=1))
-            worker.queue_service.list_items = Mock(return_value=([future, unapproved, due], 3))
-            worker.run_service.can_start_publish = Mock(return_value=(True, None))
-            worker.run_service.start_publish = Mock(return_value=Mock(id="run-1", status="queued"))
+            invalid = self._item("invalid-owner", "approved", now - timedelta(minutes=2), user_id="")
+            due_a = self._item("due-a", "approved", now - timedelta(minutes=1), user_id="user-a").model_copy(
+                update={"dryRunId": "dry-a", "xAccountId": "account-a"}
+            )
+            due_b = self._item("due-b", "approved", now - timedelta(seconds=1), user_id="user-b").model_copy(
+                update={"dryRunId": "dry-b", "xAccountId": "account-b"}
+            )
+            store.tables["queue_items"][invalid.id] = invalid.model_dump(mode="json")
+            store.tables["queue_items"][due_a.id] = due_a.model_dump(mode="json")
+            store.tables["queue_items"][due_b.id] = due_b.model_dump(mode="json")
+            for owner, item in (("user-a", due_a), ("user-b", due_b)):
+                store.upsert_run(
+                    RunRecord(
+                        id=f"dry-{owner[-1]}",
+                        queueItemId=item.id,
+                        mode="dry_run",
+                        status="completed",
+                        startedAt=now - timedelta(minutes=1),
+                        finishedAt=now - timedelta(minutes=1),
+                        userId=owner,
+                    ).model_dump(mode="json")
+                )
 
             asyncio.run(worker.run_cycle(now))
 
-            worker.run_service.start_publish.assert_called_once_with("due")
+            self.assertEqual(len(store.runs(user_id="user-a")), 1)
+            self.assertEqual(len(store.runs(user_id="user-b")), 2)
+            self.assertTrue(all(row["userId"] == "user-b" for row in store.runs(user_id="user-b")))
 
     def test_worker_refuses_to_start_when_owner_bootstrap_fails(self) -> None:
         class RefusingStore(InMemoryStore):
@@ -76,7 +106,7 @@ class SchedulerWorkerTests(unittest.TestCase):
             root = Path(temp_dir)
             settings = self._settings(root)
             store = InMemoryStore()
-            service = RunService(settings, QueueService(store), None, store=store)
+            service = RunService(settings, QueueService(store, "user-a"), None, store=store, user_id="user-a")
             started_at = datetime.now(timezone.utc)
             service._append_run(
                 RunRecord(
@@ -87,6 +117,7 @@ class SchedulerWorkerTests(unittest.TestCase):
                     startedAt=started_at,
                     finishedAt=started_at,
                     message="failed",
+                    userId="user-a",
                 )
             )
 
@@ -94,6 +125,71 @@ class SchedulerWorkerTests(unittest.TestCase):
 
             self.assertFalse(allowed)
             self.assertIn("Next publish attempt", reason or "")
+
+
+class RunArtifactRegistrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publish_result_artifacts_are_registered_under_the_run_owner_before_persistence(self) -> None:
+        """Catches run artifacts exposed from a publisher result without an owner DB record."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for directory in (root / "logs", root / "screenshots", root / "traces"):
+                directory.mkdir()
+            trace_path = root / "traces" / "publish-proof.zip"
+            trace_path.write_bytes(b"owner-scoped trace")
+            settings = Settings(
+                dry_run=False,
+                posting_enabled=True,
+                logs_dir=root / "logs",
+                screenshots_dir=root / "screenshots",
+                traces_dir=root / "traces",
+            )
+            class ArtifactOrderingStore(InMemoryStore):
+                def upsert_run(self, payload):
+                    for artifact in payload.get("artifacts") or []:
+                        if artifact["id"] not in self.tables["artifact_records"]:
+                            raise AssertionError("run exposed an artifact before DB registration")
+                    super().upsert_run(payload)
+
+            store = ArtifactOrderingStore()
+            queue = QueueService(store, "user-a")
+            artifacts = ArtifactService(settings, store, "user-a")
+            publisher = FakePublisher(
+                PublishResult(
+                    success=True,
+                    message="Published.",
+                    artifacts=(PublishArtifact(path=trace_path, type="trace"),),
+                )
+            )
+            service = RunService(
+                settings,
+                queue,
+                artifacts,
+                store=store,
+                publisher=publisher,
+                user_id="user-a",
+            )
+            item = queue.create_item(
+                "How to audit one workflow step. Checklist: https://example.com/checklist",
+                pillar="mini_guides",
+                cta_type="checklist",
+                target_url="https://example.com/checklist",
+                utm_campaign="audit",
+                utm_content="proof",
+                x_account_id="account-a",
+            )
+            dry_run = service.start_dry_run(item.id)
+            queue.approve_item(item.id)
+
+            publish = service.start_publish(item.id)
+            await service._tasks[publish.id]
+            completed = service.get_run(publish.id)
+
+            self.assertEqual(dry_run.status, "completed")
+            self.assertEqual(completed.status, "completed")
+            self.assertEqual(len(completed.artifacts), 1)
+            self.assertEqual(completed.artifacts[0].name, "publish-proof.zip")
+            self.assertEqual(store.count("artifact_records", user_id="user-a"), 1)
+            self.assertEqual(ArtifactService(settings, store, "user-b").list_artifacts(), [])
 
 
 if __name__ == "__main__":

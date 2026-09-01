@@ -42,6 +42,8 @@ class AgentHarness:
         event_writer: AgentEventWriter | None = None,
         store: PostgresStore | None = None,
     ) -> None:
+        if store is None:
+            raise ValueError("AgentHarness requires a store")
         self.settings = settings
         self.queue_service = queue_service
         self.run_service = run_service

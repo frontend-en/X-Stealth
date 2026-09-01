@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 from src.api.schemas import Artifact, ArtifactType
 from src.config import Settings
@@ -109,6 +110,6 @@ class ArtifactService:
             return None
         return candidate
 
-    @staticmethod
-    def _make_id(artifact_type: ArtifactType, path: Path) -> str:
-        return f"{artifact_type}-{path.name.replace('.', '__')}"
+    def _make_id(self, artifact_type: ArtifactType, path: Path) -> str:
+        identity = f"{self.user_id}\0{artifact_type}\0{path}"
+        return f"artifact-{uuid5(NAMESPACE_URL, identity).hex}"

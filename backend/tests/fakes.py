@@ -6,6 +6,23 @@ from collections import defaultdict
 from typing import Any
 
 
+TENANT_TABLES = frozenset(
+    {
+        "queue_items",
+        "runs",
+        "agent_events",
+        "funnel_events",
+        "conversations",
+        "chat_messages",
+        "pipeline_runs",
+        "pipeline_agent_configs",
+        "trend_reports",
+        "artifact_records",
+        "x_accounts",
+    }
+)
+
+
 class InMemoryStore:
     """Implements the small repository surface used by unit tests."""
 
@@ -21,29 +38,37 @@ class InMemoryStore:
         return None
 
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:
+        self._require_user_id(payload.get("userId"))
         self.tables["queue_items"][payload["id"]] = payload
 
     def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
+        owner = self._require_user_id(user_id)
         items = sorted(
             self.tables["queue_items"].values(),
             key=lambda item: (item.get("createdAt") or "", item["id"]),
             reverse=True,
         )
-        if user_id:
-            items = [item for item in items if item.get("userId") == user_id]
+        items = [item for item in items if item.get("userId") == owner]
         return items[offset : offset + limit], len(items)
 
     def queue_item(self, item_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+        owner = self._require_user_id(user_id)
         item = self.tables["queue_items"].get(item_id)
-        return item if item and (not user_id or item.get("userId") == user_id) else None
+        return item if item and item.get("userId") == owner else None
+
+    def scheduler_queue_items(self, *, limit: int) -> list[dict[str, Any]]:
+        return sorted(
+            self.tables["queue_items"].values(),
+            key=lambda item: (item.get("createdAt") or "", item["id"]),
+            reverse=True,
+        )[:limit]
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
+        self._require_user_id(payload.get("userId"))
         self.tables["runs"][payload["id"]] = payload
 
     def runs(self, limit: int | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
-        items = self.list("runs", order_by="started_at DESC, id DESC")
-        if user_id:
-            items = [item for item in items if item.get("userId") == user_id]
+        items = self.list("runs", user_id=user_id, order_by="started_at DESC, id DESC")
         return items if limit is None else items[:limit]
 
     def x_accounts(self, *, user_id: str) -> list[dict[str, Any]]:
@@ -70,7 +95,9 @@ class InMemoryStore:
         return self._payload_lookup("x_accounts", "xUserId", x_user_id)
 
     def upsert(self, table: str, payload: dict[str, Any], **_: Any) -> None:
-        if table == "x_accounts":
+        if table in TENANT_TABLES:
+            self._require_user_id(payload.get("userId"))
+        if table in TENANT_TABLES:
             existing = self.tables[table].get(payload["id"])
             if existing and existing.get("userId") != payload.get("userId"):
                 return
@@ -80,10 +107,9 @@ class InMemoryStore:
         self, table: str, record_id: str, *, user_id: str | None = None
     ) -> dict[str, Any] | None:
         item = self.tables[table].get(record_id)
-        if table == "x_accounts":
-            if not user_id or not user_id.strip():
-                raise ValueError("A non-empty user_id is required for tenant-owned state")
-            return item if item and item.get("userId") == user_id else None
+        if table in TENANT_TABLES:
+            owner = self._require_user_id(user_id)
+            return item if item and item.get("userId") == owner else None
         return item
 
     def list(
@@ -95,6 +121,7 @@ class InMemoryStore:
         order_by: str = "id",
         user_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        owner = self._require_user_id(user_id) if table in TENANT_TABLES else None
         field = {
             "updated_at": "updatedAt",
             "created_at": "createdAt",
@@ -103,13 +130,14 @@ class InMemoryStore:
         }.get(order_by.split()[0], "id")
         reverse = "DESC" in order_by
         items = sorted(self.tables[table].values(), key=lambda item: (item.get(field) or "", item["id"]), reverse=reverse)
-        if user_id:
-            items = [item for item in items if item.get("userId") == user_id]
+        if owner:
+            items = [item for item in items if item.get("userId") == owner]
         return items[offset:] if limit is None else items[offset : offset + limit]
 
     def count(self, table: str, *, user_id: str | None = None, **_: Any) -> int:
+        owner = self._require_user_id(user_id) if table in TENANT_TABLES else None
         items = self.tables[table].values()
-        return sum(1 for item in items if not user_id or item.get("userId") == user_id)
+        return sum(1 for item in items if not owner or item.get("userId") == owner)
 
     def next_conversation_session_number(self, user_id: str | None = None) -> int:
         counter_key = user_id or "__global__"
@@ -142,3 +170,10 @@ class InMemoryStore:
             (item for item in self.tables[table].values() if item.get(key) == value),
             None,
         )
+
+    @staticmethod
+    def _require_user_id(user_id: str | None) -> str:
+        owner = user_id.strip() if user_id else ""
+        if not owner:
+            raise ValueError("A non-empty user_id is required for tenant-owned state")
+        return owner

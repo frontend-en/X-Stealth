@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Protocol
+
+from src.api.schemas import ArtifactType
+
+
+@dataclass(frozen=True)
+class PublishArtifact:
+    """Ownerless publisher output that must be registered by the owning run."""
+
+    path: Path
+    type: ArtifactType
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -12,6 +25,7 @@ class PublishResult:
 
     success: bool
     message: str | None = None
+    artifacts: tuple[PublishArtifact, ...] = ()
 
 
 class Publisher(Protocol):

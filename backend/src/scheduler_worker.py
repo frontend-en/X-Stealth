@@ -10,6 +10,9 @@ from loguru import logger
 from .config import Settings, load_settings
 from .database import PostgresStore
 from .logging_config import setup_logging
+from .api.schemas import QueueItem
+from .publishers.base import Publisher
+from .services.artifact_service import ArtifactService
 from .services.queue_service import QueueService
 from .services.run_service import RunService
 
@@ -17,13 +20,16 @@ from .services.run_service import RunService
 class SchedulerWorker:
     """Poll the managed queue without bypassing publishing safeguards."""
 
-    def __init__(self, settings: Settings, store: PostgresStore | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        store: PostgresStore | None = None,
+        publisher: Publisher | None = None,
+    ) -> None:
         self.settings = settings
-        self.store = store
-        if self.store is not None:
-            self.store.bootstrap(settings.legacy_owner_x_user_id)
-        self.queue_service = QueueService(self.store)
-        self.run_service = RunService(settings, self.queue_service, None, store=self.store)
+        self.store = store or PostgresStore(settings.database_url)
+        self.store.bootstrap(settings.legacy_owner_x_user_id)
+        self.publisher = publisher
         self.log = logger.bind(component="scheduler")
 
     async def run_forever(self) -> None:
@@ -35,7 +41,18 @@ class SchedulerWorker:
     async def run_cycle(self, now: datetime | None = None) -> None:
         """Start at most one eligible publish attempt for the current cycle."""
         current_time = now or datetime.now(timezone.utc)
-        items, _ = self.queue_service.list_items(limit=200)
+        items: list[QueueItem] = []
+        for raw in self.store.scheduler_queue_items(limit=200):
+            try:
+                owner = str(raw.get("userId") or "").strip()
+                if not owner:
+                    raise ValueError("Queue item has no owner")
+                items.append(QueueItem.model_validate(raw))
+            except Exception:
+                self.log.warning(
+                    "Scheduler skipped malformed or ownerless item",
+                    queue_item_id=raw.get("id"),
+                )
         due_items = sorted(
             (
                 item
@@ -52,25 +69,41 @@ class SchedulerWorker:
 
         self.log.info("Scheduler found due approved items", count=len(due_items))
         for item in due_items:
-            allowed, reason = self.run_service.can_start_publish(item.id)
-            if not allowed:
-                self.log.warning(
-                    "Scheduler skipped due item",
-                    queue_item_id=item.id,
-                    reason=reason,
+            try:
+                owner = str(item.userId or "").strip()
+                queue_service = QueueService(self.store, owner)
+                artifact_service = ArtifactService(self.settings, self.store, owner)
+                run_service = RunService(
+                    self.settings,
+                    queue_service,
+                    artifact_service,
+                    store=self.store,
+                    publisher=self.publisher,
+                    user_id=owner,
                 )
-                if reason and reason.startswith("Next publish attempt"):
-                    return
-                continue
+                allowed, reason = run_service.can_start_publish(item.id)
+                if not allowed:
+                    self.log.warning(
+                        "Scheduler skipped due item",
+                        queue_item_id=item.id,
+                        reason=reason,
+                    )
+                    continue
 
-            run = self.run_service.start_publish(item.id)
-            self.log.info(
-                "Scheduler started publish run",
-                queue_item_id=item.id,
-                run_id=run.id,
-                status=run.status,
-            )
-            return
+                run = run_service.start_publish(item.id)
+                self.log.info(
+                    "Scheduler started publish run",
+                    queue_item_id=item.id,
+                    run_id=run.id,
+                    status=run.status,
+                )
+                return
+            except Exception:
+                self.log.exception(
+                    "Scheduler failed one owner-scoped item",
+                    queue_item_id=item.id,
+                    user_id=item.userId,
+                )
 
 
 async def async_main() -> int:

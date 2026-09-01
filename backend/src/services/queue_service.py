@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from src.api.schemas import CtaType, PostPillar, QueueItem, QueueItemRisk, QueueItemStatus, ValidationResult
 from src.database import PostgresStore
@@ -48,9 +49,11 @@ def risk_for_validation(validation: ValidationResult) -> QueueItemRisk:
 class QueueService:
     """Manage queue items persisted in PostgreSQL."""
 
-    def __init__(self, store: PostgresStore, user_id: str | None = None) -> None:
+    def __init__(self, store: PostgresStore, user_id: str) -> None:
         self.store = store
-        self.user_id = user_id
+        self.user_id = user_id.strip() if user_id else ""
+        if not self.user_id:
+            raise ValueError("A non-empty user_id is required for tenant-owned state")
 
     def list_items(self, limit: int = 50, offset: int = 0) -> tuple[list[QueueItem], int]:
         rows, total = self.store.queue_items(limit=limit, offset=offset, user_id=self.user_id)
@@ -84,7 +87,7 @@ class QueueService:
         validation = validate_post_text(text)
         status = "draft" if validation.valid else "blocked"
         item = QueueItem(
-            id=self._make_item_id(now),
+            id=self._make_item_id(),
             text=text.replace("\r\n", "\n").replace("\r", "\n").strip(),
             textLength=validation.textLength,
             status=status,
@@ -187,9 +190,9 @@ class QueueService:
     def _now() -> datetime:
         return datetime.now(timezone.utc)
 
-    def _make_item_id(self, now: datetime) -> str:
-        existing_count = self.store.count("queue_items") + 1
-        return f"queue-{now.strftime('%Y%m%d-%H%M%S-%f')}-{existing_count:06d}"
+    @staticmethod
+    def _make_item_id() -> str:
+        return f"queue-{uuid4().hex}"
 
     def _append_item(
         self,

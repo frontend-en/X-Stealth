@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from src.agent.schemas import AgentEvent
 from src.config import Settings
@@ -30,7 +31,7 @@ class AgentEventWriter:
     ) -> AgentEvent:
         now = datetime.now(timezone.utc)
         event = AgentEvent(
-            id=f"event-{now.strftime('%Y%m%d-%H%M%S-%f')}",
+            id=f"event-{uuid4().hex}",
             userId=self.user_id,
             type=event_type,
             time=now,

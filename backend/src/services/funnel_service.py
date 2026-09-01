@@ -6,6 +6,7 @@ import csv
 from datetime import datetime, timezone
 from io import StringIO
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from uuid import uuid4
 
 from src.api.schemas import QueueItem
 from src.database import PostgresStore
@@ -38,7 +39,7 @@ class FunnelService:
     ) -> None:
         now = datetime.now(timezone.utc)
         event = {
-            "id": f"funnel-{now.strftime('%Y%m%d-%H%M%S-%f')}",
+            "id": f"funnel-{uuid4().hex}",
             "userId": self.user_id,
             "time": now.isoformat(),
             "postId": item.id,
@@ -76,7 +77,7 @@ class FunnelService:
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
-            writer.writerow({field: row.get(field, "") for field in fieldnames})
+            writer.writerow({field: _csv_safe(row.get(field, "")) for field in fieldnames})
         return output.getvalue()
 
     def _read_events(self) -> list[dict[str, object]]:
@@ -111,3 +112,11 @@ def _require_owner(user_id: str) -> str:
     if not owner:
         raise ValueError("A non-empty user_id is required for tenant-owned state")
     return owner
+
+
+def _csv_safe(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if value.lstrip().startswith(("=", "+", "-", "@")):
+        return f"'{value}"
+    return value
