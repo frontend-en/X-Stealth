@@ -225,14 +225,6 @@ class PostgresStore:
     @staticmethod
     def _apply_tenant_ownership(cursor) -> None:
         ownerless = "(user_id IS NULL OR btrim(user_id) = '')"
-        cursor.execute(
-            """
-            UPDATE x_accounts
-            SET user_id = NULLIF(btrim(payload->>'userId'), '')
-            WHERE (user_id IS NULL OR btrim(user_id) = '')
-              AND NULLIF(btrim(payload->>'userId'), '') IS NOT NULL
-            """
-        )
         legacy_checks = " OR ".join(
             f"EXISTS (SELECT 1 FROM {table} WHERE {ownerless})"
             for table in sorted(TENANT_STATE_TABLES)

@@ -79,6 +79,48 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         self.assertEqual(recorded, 0)
         self.assertFalse(store._schema_ready)
 
+    def test_payload_owner_cannot_bypass_ownerless_database_rejection(self) -> None:
+        with psycopg.connect(self.dsn) as connection:
+            connection.execute(
+                "INSERT INTO x_accounts (id, payload) VALUES ('account-ownerless', %s)",
+                (
+                    Jsonb(
+                        {
+                            "id": "account-ownerless",
+                            "userId": "user-from-payload",
+                            "xUserId": "x-ownerless",
+                            "status": "inactive",
+                        }
+                    ),
+                ),
+            )
+
+        store = PostgresStore(self.dsn)
+        with self.assertRaisesRegex(RuntimeError, "Ownerless tenant data"):
+            store.bootstrap()
+
+        with psycopg.connect(self.dsn) as connection:
+            persisted_payload_owner = connection.execute(
+                "SELECT payload->>'userId' FROM x_accounts WHERE id = 'account-ownerless'"
+            ).fetchone()[0]
+            account_owner_column = connection.execute(
+                """
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'x_accounts'
+                  AND column_name = 'user_id'
+                """
+            ).fetchone()[0]
+            artifact_table = connection.execute(
+                "SELECT to_regclass('artifact_records')"
+            ).fetchone()[0]
+
+        self.assertEqual(persisted_payload_owner, "user-from-payload")
+        self.assertEqual(account_owner_column, 0)
+        self.assertIsNone(artifact_table)
+        self.assertFalse(store._schema_ready)
+
     def test_clean_database_enforces_tenant_contract(self) -> None:
         store = PostgresStore(self.dsn)
         store.bootstrap()
@@ -141,6 +183,15 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
                         VALUES ('ownerless-direct', %s, 'draft', NULL)
                         """,
                         (Jsonb({"id": "ownerless-direct", "status": "draft"}),),
+                    )
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                with connection.transaction():
+                    connection.execute(
+                        """
+                        INSERT INTO queue_items (id, payload, status, user_id)
+                        VALUES ('blank-owner-direct', %s, 'draft', '   ')
+                        """,
+                        (Jsonb({"id": "blank-owner-direct", "status": "draft"}),),
                     )
 
         self.assertEqual(artifact_table, "artifact_records")
