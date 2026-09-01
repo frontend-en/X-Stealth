@@ -51,7 +51,13 @@ class FailingXClient:
 class TrendRadarTests(unittest.IsolatedAsyncioTestCase):
     def _service(self, researcher=None, x_client=None):
         settings = Settings(trend_radar_timezone="Europe/Moscow", x_bearer_token="test-token")
-        return TrendRadarService(settings, InMemoryStore(), researcher=researcher or FakeResearcher(), x_client=x_client or FakeXClient())
+        return TrendRadarService(
+            settings,
+            InMemoryStore(),
+            "user-a",
+            researcher=researcher or FakeResearcher(),
+            x_client=x_client or FakeXClient(),
+        )
 
     async def test_builds_confirmed_report_and_deduplicates_the_day(self):
         service = self._service()
@@ -99,6 +105,34 @@ class TrendRadarTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(report.status, "failed")
         self.assertIn("X API unavailable", report.error)
+
+    async def test_same_day_reports_are_deduplicated_per_owner_instead_of_globally(self):
+        """Catches a shared daily report ID/store that makes user B reuse user A's report."""
+        store = InMemoryStore()
+        settings = Settings(trend_radar_timezone="Europe/Moscow", x_bearer_token="test-token")
+        owner_a = TrendRadarService(
+            settings,
+            store,
+            user_id="user-a",
+            researcher=FakeResearcher(),
+            x_client=FakeXClient(),
+        )
+        owner_b = TrendRadarService(
+            settings,
+            store,
+            user_id="user-b",
+            researcher=FakeResearcher(),
+            x_client=FakeXClient(),
+        )
+
+        report_a = await owner_a.run_today()
+        report_b = await owner_b.run_today()
+
+        self.assertEqual(report_a.userId, "user-a")
+        self.assertEqual(report_b.userId, "user-b")
+        self.assertNotEqual(report_a.id, report_b.id)
+        self.assertEqual([item.id for item in owner_a.reports.list()], [report_a.id])
+        self.assertEqual([item.id for item in owner_b.reports.list()], [report_b.id])
 
 
 if __name__ == "__main__":

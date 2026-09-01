@@ -15,6 +15,7 @@ os.environ["DASHBOARD_PASSWORD"] = "test-dashboard-password"
 os.environ["AUTH_COOKIE_SECURE"] = "false"
 
 from src.agent.pipeline import PipelineOrchestrator, StageResult  # noqa: E402
+from src.agent.events import AgentEventWriter  # noqa: E402
 from src.api.app import (  # noqa: E402
     AUTH_COOKIE_NAME,
     PASSWORD_GATE_COOKIE_NAME,
@@ -447,13 +448,11 @@ class TenantIsolationTests(unittest.TestCase):
             )
             for user_id in ("user-a", "user-b")
         }
-        self.trend_radar = TrendRadarService(self.settings, self.store)
         app.state.store = self.store
         app.state.pipeline_orchestrators = self.orchestrators
+        app.state.trend_radar_services = {}
         app.state.dashboard_auth = self.dashboard_auth
         app.dependency_overrides[get_settings] = lambda: self.settings
-        app.dependency_overrides[get_trend_radar_service] = lambda: self.trend_radar
-        app.dependency_overrides[get_artifact_service] = lambda: ArtifactService(self.settings)
         self.client = TestClient(app)
         self.user_a_headers = auth_headers(self.store, self.dashboard_auth, "user-a", "x-user-a")
         self.user_b_headers = auth_headers(self.store, self.dashboard_auth, "user-b", "x-user-b")
@@ -461,6 +460,7 @@ class TenantIsolationTests(unittest.TestCase):
     def tearDown(self) -> None:
         app.dependency_overrides.clear()
         del app.state.pipeline_orchestrators
+        del app.state.trend_radar_services
         del app.state.store
         self.temp_dir.cleanup()
 
@@ -569,6 +569,41 @@ class TenantIsolationTests(unittest.TestCase):
         self.assertEqual(owner_read.status_code, 200)
         self.assertEqual(foreign_read.status_code, 404)
 
+    def test_agent_audit_writes_inherit_the_service_owner_and_are_invisible_to_other_users(self) -> None:
+        """Catches ownerless agent_events writes or an owner supplied by event details."""
+        writer = AgentEventWriter(self.settings, self.store, "user-a")
+
+        event = writer.write(
+            "proposal_created",
+            "Agent proposal created.",
+            details={"userId": "user-b", "valid": True},
+        )
+
+        self.assertEqual(event.userId, "user-a")
+        self.assertEqual(
+            [row["id"] for row in self.store.list("agent_events", user_id="user-a")],
+            [event.id],
+        )
+        self.assertEqual(self.store.list("agent_events", user_id="user-b"), [])
+
+    def test_artifact_registration_requires_allowlisted_path_before_owner_index_write(self) -> None:
+        """Catches DB records for unsafe paths and directory-scan discovery of unregistered files."""
+        owned_path = self.settings.traces_dir / "owned-proof.zip"
+        owned_path.write_bytes(b"registered test artifact")
+        legacy_path = self.settings.traces_dir / "legacy-proof.zip"
+        legacy_path.write_bytes(b"unregistered test artifact")
+        outside_path = Path(self.temp_dir.name) / "outside.zip"
+        outside_path.write_bytes(b"outside allowlist")
+        service = ArtifactService(self.settings, self.store, "user-a")
+
+        artifact = service.register_artifact(owned_path, "trace")
+
+        self.assertEqual([item.id for item in service.list_artifacts()], [artifact.id])
+        self.assertIsNone(service.resolve_artifact_path("trace-legacy-proof__zip"))
+        with self.assertRaisesRegex(ValueError, "allowlisted"):
+            service.register_artifact(outside_path, "trace")
+        self.assertEqual(self.store.count("artifact_records", user_id="user-a"), 1)
+
     def _create_resources_for_both_users(self) -> dict[str, str]:
         self.store.upsert("x_accounts", self._x_account("account-a", "user-a", "x-user-a"))
         self.store.upsert("x_accounts", self._x_account("account-b", "user-b", "x-user-b"))
@@ -585,6 +620,12 @@ class TenantIsolationTests(unittest.TestCase):
         self._save_trend_report("trend-a", "2026-08-30", "user-a", datetime(2026, 9, 1, 10, tzinfo=timezone.utc))
         (self.settings.traces_dir / "user-a-proof.zip").write_bytes(b"safe test artifact")
         (self.settings.traces_dir / "user-b-proof.zip").write_bytes(b"safe test artifact")
+        ArtifactService(self.settings, self.store, "user-a").register_artifact(
+            self.settings.traces_dir / "user-a-proof.zip", "trace"
+        )
+        ArtifactService(self.settings, self.store, "user-b").register_artifact(
+            self.settings.traces_dir / "user-b-proof.zip", "trace"
+        )
 
         return {
             "queue_a": queue_a,
@@ -628,6 +669,7 @@ class TenantIsolationTests(unittest.TestCase):
     def _save_trend_report(self, report_id: str, report_date: str, user_id: str, created_at: datetime) -> None:
         report = TrendReport(
             id=report_id,
+            userId=user_id,
             reportDate=report_date,
             status="completed",
             topic=f"Trend owned by {user_id}",

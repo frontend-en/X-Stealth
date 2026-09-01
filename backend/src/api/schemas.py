@@ -339,6 +339,7 @@ class TrendRadarRunRequest(BaseModel):
 
 class TrendReport(BaseModel):
     id: str
+    userId: str = Field(min_length=1)
     reportDate: str
     status: TrendReportStatus = "running"
     focusQuery: str = ""

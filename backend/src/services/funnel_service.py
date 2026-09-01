@@ -14,8 +14,9 @@ from src.database import PostgresStore
 class FunnelService:
     """Build UTM URLs and write append-only funnel events."""
 
-    def __init__(self, store: PostgresStore) -> None:
+    def __init__(self, store: PostgresStore, user_id: str) -> None:
         self.store = store
+        self.user_id = _require_owner(user_id)
 
     def build_utm_url(self, item: QueueItem) -> str | None:
         if not item.targetUrl:
@@ -38,6 +39,7 @@ class FunnelService:
         now = datetime.now(timezone.utc)
         event = {
             "id": f"funnel-{now.strftime('%Y%m%d-%H%M%S-%f')}",
+            "userId": self.user_id,
             "time": now.isoformat(),
             "postId": item.id,
             "pillar": item.pillar,
@@ -52,7 +54,7 @@ class FunnelService:
             "postedAt": item.postedAt.isoformat() if item.postedAt else None,
             "notes": notes if notes is not None else item.notes,
         }
-        self.store.upsert("funnel_events", event, event_time=now)
+        self.store.upsert("funnel_events", event, user_id=self.user_id, event_time=now)
 
     def export_csv(self) -> str:
         rows = self._read_events()
@@ -78,7 +80,11 @@ class FunnelService:
         return output.getvalue()
 
     def _read_events(self) -> list[dict[str, object]]:
-        return self.store.list("funnel_events", order_by="event_time ASC, id ASC")
+        return self.store.list(
+            "funnel_events",
+            user_id=self.user_id,
+            order_by="event_time ASC, id ASC",
+        )
 
     @staticmethod
     def default_campaign(item: QueueItem) -> str:
@@ -98,3 +104,10 @@ def build_utm_url(target_url: str, *, campaign: str, content: str) -> str:
         }
     )
     return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def _require_owner(user_id: str) -> str:
+    owner = user_id.strip() if user_id else ""
+    if not owner:
+        raise ValueError("A non-empty user_id is required for tenant-owned state")
+    return owner

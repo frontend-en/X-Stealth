@@ -13,8 +13,11 @@ from src.database import PostgresStore
 class AgentEventWriter:
     """Write append-only agent events without exposing sensitive state."""
 
-    def __init__(self, settings: Settings, store: PostgresStore) -> None:
+    def __init__(self, settings: Settings, store: PostgresStore, user_id: str) -> None:
         self.store = store
+        self.user_id = user_id.strip() if user_id else ""
+        if not self.user_id:
+            raise ValueError("A non-empty user_id is required for tenant-owned state")
 
     def write(
         self,
@@ -28,6 +31,7 @@ class AgentEventWriter:
         now = datetime.now(timezone.utc)
         event = AgentEvent(
             id=f"event-{now.strftime('%Y%m%d-%H%M%S-%f')}",
+            userId=self.user_id,
             type=event_type,
             time=now,
             queueItemId=queue_item_id,
@@ -35,5 +39,10 @@ class AgentEventWriter:
             message=message,
             details=details or {},
         )
-        self.store.upsert("agent_events", event.model_dump(mode="json"), event_time=now)
+        self.store.upsert(
+            "agent_events",
+            event.model_dump(mode="json"),
+            user_id=self.user_id,
+            event_time=now,
+        )
         return event

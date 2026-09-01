@@ -58,6 +58,7 @@ from src.api.schemas import (
     XAccountResponse,
 )
 from src.agent.harness import AgentHarness
+from src.agent.events import AgentEventWriter
 from src.agent.pipeline import PipelineOrchestrator
 from src.config import Settings, load_settings
 from src.database import PostgresStore
@@ -109,6 +110,7 @@ AUTH_COOKIE_NAME = "x_autoposter_session"
 PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
 app.state.dashboard_auth = DashboardAuth()
 app.state.pipeline_orchestrators_lock = Lock()
+app.state.trend_radar_services_lock = Lock()
 PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session", "/api/v1/auth/x/callback"})
 PASSWORD_GATED_API_PATHS = frozenset({"/api/v1/auth/logout", "/api/v1/auth/x/login"})
 
@@ -197,8 +199,12 @@ def get_queue_service(
     return QueueService(store, user_id=user["id"])
 
 
-def get_artifact_service(settings: Annotated[Settings, Depends(get_settings)]) -> ArtifactService:
-    return ArtifactService(settings)
+def get_artifact_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
+) -> ArtifactService:
+    return ArtifactService(settings, store, user["id"])
 
 
 def get_quality_service() -> QualityService:
@@ -206,9 +212,10 @@ def get_quality_service() -> QualityService:
 
 
 def get_funnel_service(
-    settings: Annotated[Settings, Depends(get_settings)], store: Annotated[PostgresStore, Depends(get_store)]
+    store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> FunnelService:
-    return FunnelService(store)
+    return FunnelService(store, user["id"])
 
 
 def get_run_service(
@@ -227,8 +234,16 @@ def get_agent_harness(
     run_service: Annotated[RunService, Depends(get_run_service)],
     artifact_service: Annotated[ArtifactService, Depends(get_artifact_service)],
     store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> AgentHarness:
-    return AgentHarness(settings, queue_service, run_service, artifact_service, store=store)
+    return AgentHarness(
+        settings,
+        queue_service,
+        run_service,
+        artifact_service,
+        store=store,
+        event_writer=AgentEventWriter(settings, store, user["id"]),
+    )
 
 
 def get_pipeline_orchestrator(
@@ -252,11 +267,23 @@ def get_pipeline_orchestrator(
 
 
 def get_trend_radar_service(
-    settings: Annotated[Settings, Depends(get_settings)], store: Annotated[PostgresStore, Depends(get_store)]
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> TrendRadarService:
-    if not hasattr(app.state, "trend_radar_service"):
-        app.state.trend_radar_service = TrendRadarService(settings, store)
-    return app.state.trend_radar_service
+    with app.state.trend_radar_services_lock:
+        services: dict[str, TrendRadarService] | None = getattr(
+            app.state, "trend_radar_services", None
+        )
+        if services is None:
+            services = {}
+            app.state.trend_radar_services = services
+        user_id = user["id"]
+        service = services.get(user_id)
+        if service is None:
+            service = TrendRadarService(settings, store, user_id)
+            services[user_id] = service
+        return service
 
 
 @app.get("/api/v1/health", response_model=HealthResponse)

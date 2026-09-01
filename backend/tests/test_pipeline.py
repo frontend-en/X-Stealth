@@ -364,6 +364,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.now(timezone.utc)
         report = TrendReport(
             id="trend-today",
+            userId="user-a",
             reportDate=now.astimezone(ZoneInfo(orchestrator.settings.trend_radar_timezone)).date().isoformat(),
             status="completed",
             topic="AI-автоматизация",
@@ -399,6 +400,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         ):
             report = TrendReport(
                 id=f"trend-{user_id}",
+                userId=user_id,
                 reportDate=report_date,
                 status="completed",
                 topic=topic,

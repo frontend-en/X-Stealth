@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.api.schemas import QueueItem, RunRecord
 from src.config import Settings
 from src.scheduler_worker import SchedulerWorker
-from src.services.artifact_service import ArtifactService
 from src.services.queue_service import QueueService
 from src.services.run_service import RunService
 from tests.fakes import InMemoryStore
@@ -77,7 +76,7 @@ class SchedulerWorkerTests(unittest.TestCase):
             root = Path(temp_dir)
             settings = self._settings(root)
             store = InMemoryStore()
-            service = RunService(settings, QueueService(store), ArtifactService(settings), store=store)
+            service = RunService(settings, QueueService(store), None, store=store)
             started_at = datetime.now(timezone.utc)
             service._append_run(
                 RunRecord(

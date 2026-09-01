@@ -17,7 +17,13 @@ async def async_main() -> int:
     setup_logging(settings.log_level, settings.logs_dir)
     store = PostgresStore(settings.database_url)
     store.bootstrap(settings.legacy_owner_x_user_id)
-    report = await TrendRadarService(settings, store).run_today()
+    if not settings.legacy_owner_x_user_id:
+        raise RuntimeError("LEGACY_OWNER_X_USER_ID is required for the standalone Trend Radar worker.")
+    report = await TrendRadarService(
+        settings,
+        store,
+        f"user-{settings.legacy_owner_x_user_id}",
+    ).run_today()
     logger.info("Trend Radar finished", report_date=report.reportDate, status=report.status)
     return 0 if report.status in {"completed", "insufficient_data"} else 1
 

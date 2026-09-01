@@ -23,6 +23,7 @@ class AgentEvent(BaseModel):
     """Append-only audit event for agent actions."""
 
     id: str
+    userId: str = Field(min_length=1)
     type: Literal[
         "proposal_created",
         "draft_created",

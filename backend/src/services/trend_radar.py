@@ -21,8 +21,9 @@ from src.database import PostgresStore
 class TrendReportStore:
     """Keeps daily reports durable and easy to reuse as pipeline context."""
 
-    def __init__(self, store: PostgresStore) -> None:
+    def __init__(self, store: PostgresStore, user_id: str) -> None:
         self.store = store
+        self.user_id = _require_owner(user_id)
         ensure_table = getattr(self.store, "ensure_trend_reports_schema", None)
         if ensure_table:
             ensure_table()
@@ -31,6 +32,7 @@ class TrendReportStore:
         self.store.upsert(
             "trend_reports",
             report.model_dump(mode="json"),
+            user_id=self.user_id,
             report_date=report.reportDate,
             created_at=report.createdAt,
             status=report.status,
@@ -41,7 +43,12 @@ class TrendReportStore:
 
     def list(self, limit: int | None = None) -> list[TrendReport]:
         reports: list[TrendReport] = []
-        for raw in self.store.list("trend_reports", limit=limit, order_by="created_at DESC, id DESC"):
+        for raw in self.store.list(
+            "trend_reports",
+            user_id=self.user_id,
+            limit=limit,
+            order_by="created_at DESC, id DESC",
+        ):
             try:
                 reports.append(TrendReport.model_validate(raw))
             except Exception:
@@ -195,11 +202,13 @@ class TrendRadarService:
         self,
         settings: Settings,
         store: PostgresStore,
+        user_id: str,
         researcher: OpenAITrendResearchClient | None = None,
         x_client: XTrendClient | None = None,
     ) -> None:
         self.settings = settings
-        self.reports = TrendReportStore(store)
+        self.user_id = _require_owner(user_id)
+        self.reports = TrendReportStore(store, self.user_id)
         self.researcher = researcher or OpenAITrendResearchClient(settings)
         self.x_client = x_client or XTrendClient(settings.x_bearer_token)
         self.log = logger.bind(component="trend_radar")
@@ -215,7 +224,8 @@ class TrendRadarService:
             return existing
 
         report = TrendReport(
-            id=existing.id if existing else f"trend-{report_date}",
+            id=existing.id if existing else f"trend-{self.user_id}-{report_date}",
+            userId=self.user_id,
             reportDate=report_date,
             focusQuery=focus_query,
             createdAt=existing.createdAt if existing else now,
@@ -355,3 +365,10 @@ def _opportunity(value: Any) -> TrendOpportunity:
         validationSteps=_strings(value.get("validationSteps"), 4, 350),
         risks=_strings(value.get("risks"), 4, 350),
     )
+
+
+def _require_owner(user_id: str) -> str:
+    owner = user_id.strip() if user_id else ""
+    if not owner:
+        raise ValueError("A non-empty user_id is required for tenant-owned state")
+    return owner

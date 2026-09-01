@@ -25,7 +25,7 @@ class RunService:
         self,
         settings: Settings,
         queue_service: QueueService,
-        artifact_service: ArtifactService,
+        artifact_service: ArtifactService | None,
         store: PostgresStore,
         publisher: Publisher | None = None,
         user_id: str | None = None,
@@ -37,7 +37,6 @@ class RunService:
         self.publisher = publisher or XPublisher(settings, oauth or XOAuthService(settings, store))
         self.store = store
         self.quality_service = QualityService()
-        self.funnel_service = FunnelService(store)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._owns_publish_lock = False
         self.user_id = user_id
@@ -78,7 +77,7 @@ class RunService:
             if not quality.valid:
                 run.status = "blocked"
                 run.message = "; ".join(quality.errors)
-                self.funnel_service.log_event(
+                self._funnel_service(item).log_event(
                     item,
                     status="dry_run_blocked",
                     run_id=run.id,
@@ -92,7 +91,7 @@ class RunService:
                     quality_score=quality.qualityScore,
                     utm_url=quality.utmUrl,
                 )
-                self.funnel_service.log_event(
+                self._funnel_service(updated or item).log_event(
                     updated or item,
                     status="dry_run_passed",
                     run_id=run.id,
@@ -160,7 +159,7 @@ class RunService:
             run.finishedAt = now
             run.message = reason or "Publishing is not allowed."
             self._append_run(run)
-            self.funnel_service.log_event(item, status="publish_blocked", run_id=run.id, notes=run.message)
+            self._funnel_service(item).log_event(item, status="publish_blocked", run_id=run.id, notes=run.message)
             return run
 
         validation = validate_post_text(item.text)
@@ -177,7 +176,7 @@ class RunService:
             run.finishedAt = self._now()
             run.message = "Another publish run is already active."
             self._append_run(run)
-            self.funnel_service.log_event(item, status="publish_blocked", run_id=run.id, notes=run.message)
+            self._funnel_service(item).log_event(item, status="publish_blocked", run_id=run.id, notes=run.message)
             return run
         self._append_run(run)
         try:
@@ -190,14 +189,14 @@ class RunService:
     async def _execute_publish(self, run: RunRecord, item) -> None:
         running = run.model_copy(update={"status": "running", "message": "Publish run started."})
         self._append_run(running)
-        self.funnel_service.log_event(item, status="publish_started", run_id=run.id)
+        self._funnel_service(item).log_event(item, status="publish_started", run_id=run.id)
         try:
             try:
                 result = await self.publisher.publish_once(item.text, user_id=item.userId, x_account_id=item.xAccountId)
                 if not result.success:
                     raise RuntimeError(result.message or "Publish run failed.")
             except Exception as exc:
-                artifacts = self._latest_artifacts()
+                artifacts = self._latest_artifacts(item.userId or self.user_id)
                 failed = running.model_copy(
                     update={
                         "status": "failed",
@@ -207,7 +206,7 @@ class RunService:
                     }
                 )
                 self._append_run(failed)
-                self.funnel_service.log_event(item, status="publish_failed", run_id=run.id, notes=str(exc))
+                self._funnel_service(item).log_event(item, status="publish_failed", run_id=run.id, notes=str(exc))
                 return
 
             posted_item = self.queue_service.mark_posted(item.id) or item
@@ -216,16 +215,22 @@ class RunService:
                     "status": "completed",
                     "finishedAt": self._now(),
                     "message": result.message or "Publish run completed.",
-                    "artifacts": self._latest_artifacts(),
+                    "artifacts": self._latest_artifacts(item.userId or self.user_id),
                 }
             )
             self._append_run(completed)
-            self.funnel_service.log_event(posted_item, status="posted", run_id=run.id)
+            self._funnel_service(posted_item).log_event(posted_item, status="posted", run_id=run.id)
         finally:
             self._release_publish_lock()
 
-    def _latest_artifacts(self) -> list[Artifact]:
-        return self.artifact_service.list_artifacts(limit=5)
+    def _latest_artifacts(self, user_id: str | None) -> list[Artifact]:
+        service = self.artifact_service
+        if service is None or service.user_id != user_id:
+            service = ArtifactService(self.settings, self.store, user_id)
+        return service.list_artifacts(limit=5)
+
+    def _funnel_service(self, item) -> FunnelService:
+        return FunnelService(self.store, item.userId or self.user_id)
 
     def _read_runs(self) -> list[RunRecord]:
         return [RunRecord.model_validate(row) for row in self.store.runs(user_id=self.user_id)]

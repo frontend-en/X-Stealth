@@ -47,7 +47,7 @@ class AgentHarness:
         self.run_service = run_service
         self.artifact_service = artifact_service
         self.context_loader = context_loader or AgentContextLoader()
-        self.events = event_writer or AgentEventWriter(settings, store)
+        self.events = event_writer or AgentEventWriter(settings, store, queue_service.user_id)
         self.policy = AgentPolicy(settings)
         self.quality_service = QualityService()
 
