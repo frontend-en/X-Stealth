@@ -48,7 +48,15 @@ class InMemoryStore:
     def get(self, table: str, record_id: str) -> dict[str, Any] | None:
         return self.tables[table].get(record_id)
 
-    def list(self, table: str, *, limit: int | None = None, offset: int = 0, order_by: str = "id") -> list[dict[str, Any]]:
+    def list(
+        self,
+        table: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        order_by: str = "id",
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         field = {
             "updated_at": "updatedAt",
             "created_at": "createdAt",
@@ -57,10 +65,13 @@ class InMemoryStore:
         }.get(order_by.split()[0], "id")
         reverse = "DESC" in order_by
         items = sorted(self.tables[table].values(), key=lambda item: (item.get(field) or "", item["id"]), reverse=reverse)
+        if user_id:
+            items = [item for item in items if item.get("userId") == user_id]
         return items[offset:] if limit is None else items[offset : offset + limit]
 
-    def count(self, table: str, **_: Any) -> int:
-        return len(self.tables[table])
+    def count(self, table: str, *, user_id: str | None = None, **_: Any) -> int:
+        items = self.tables[table].values()
+        return sum(1 for item in items if not user_id or item.get("userId") == user_id)
 
     def next_conversation_session_number(self) -> int:
         return max((item.get("sessionNumber", 0) for item in self.tables["conversations"].values()), default=0) + 1
