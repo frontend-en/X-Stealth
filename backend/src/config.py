@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,15 @@ class Settings(BaseSettings):
         "для владельцев малого бизнеса и самостоятельных специалистов"
     )
     trend_radar_window_hours: int = Field(default=24, ge=6, le=168)
+
+    @field_validator("legacy_owner_x_user_id", mode="before")
+    @classmethod
+    def normalize_legacy_owner_x_user_id(cls, value: object) -> object:
+        """Treat an empty deployment placeholder as an absent migration owner."""
+        if isinstance(value, str):
+            normalized = value.strip()
+            return normalized or None
+        return value
 
 
 def load_settings() -> Settings:

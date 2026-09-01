@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -26,10 +27,231 @@ from src.api.app import (  # noqa: E402
 from src.api.auth import DashboardAuth  # noqa: E402
 from src.api.schemas import PostCandidate, TrendReport  # noqa: E402
 from src.config import Settings  # noqa: E402
+from src.database import PostgresStore  # noqa: E402
 from src.services.artifact_service import ArtifactService  # noqa: E402
 from src.services.trend_radar import TrendRadarService  # noqa: E402
 from src.services.x_oauth import XOAuthService  # noqa: E402
 from tests.fakes import InMemoryStore  # noqa: E402
+
+
+class RecordingCursor:
+    """Minimal psycopg cursor double that records the repository SQL boundary."""
+
+    def __init__(
+        self, *, one: list[dict] | None = None, many: list[list[dict]] | None = None
+    ) -> None:
+        self.one = list(one or [])
+        self.many = list(many or [])
+        self.executions: list[tuple[str, object]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def execute(self, query: str, parameters=None) -> None:
+        self.executions.append((" ".join(query.split()), parameters))
+
+    def fetchone(self) -> dict:
+        return self.one.pop(0)
+
+    def fetchall(self) -> list[dict]:
+        return self.many.pop(0) if self.many else []
+
+
+class RecordingConnection:
+    def __init__(self, cursor: RecordingCursor) -> None:
+        self.recording_cursor = cursor
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def cursor(self) -> RecordingCursor:
+        return self.recording_cursor
+
+
+class PostgresTenantRepositoryTests(unittest.TestCase):
+    def _store(self, cursor: RecordingCursor) -> tuple[PostgresStore, RecordingConnection]:
+        store = PostgresStore("postgresql://unused")
+        store._schema_ready = True
+        connection = RecordingConnection(cursor)
+        return store, connection
+
+    def test_tenant_reads_reject_missing_or_blank_owner_before_querying(self) -> None:
+        cursor = RecordingCursor()
+        store, connection = self._store(cursor)
+        calls = (
+            lambda: store.queue_items(limit=10, user_id=""),
+            lambda: store.queue_item("queue-a", user_id="   "),
+            lambda: store.runs(user_id=""),
+            lambda: store.get("conversations", "conversation-a", user_id=""),
+            lambda: store.list("trend_reports", user_id="   "),
+            lambda: store.count("funnel_events", user_id=""),
+            lambda: store.next_conversation_session_number(" "),
+        )
+
+        with patch.object(store, "_connect", return_value=connection):
+            for call in calls:
+                with self.subTest(call=call):
+                    with self.assertRaisesRegex(ValueError, "non-empty user_id"):
+                        call()
+
+        self.assertEqual(cursor.executions, [])
+
+    def test_tenant_reads_always_bind_owner_predicates(self) -> None:
+        cursor = RecordingCursor(
+            one=[
+                {"total": 1},
+                {"payload": {"id": "queue-a"}},
+                {"payload": {"id": "conversation-a"}},
+                {"total": 1},
+                {"value": 4},
+            ],
+            many=[
+                [{"payload": {"id": "queue-a"}}],
+                [{"payload": {"id": "run-a"}}],
+                [{"payload": {"id": "trend-a"}}],
+            ],
+        )
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.queue_items(limit=10, user_id="user-a")
+            store.queue_item("queue-a", user_id="user-a")
+            store.runs(user_id="user-a")
+            store.get("conversations", "conversation-a", user_id="user-a")
+            store.list("trend_reports", user_id="user-a")
+            store.count("funnel_events", user_id="user-a")
+            store.next_conversation_session_number("user-a")
+
+        owner_queries = [
+            entry
+            for entry in cursor.executions
+            if any(
+                f"FROM {table}" in entry[0]
+                for table in (
+                    "queue_items",
+                    "runs",
+                    "conversations",
+                    "trend_reports",
+                    "funnel_events",
+                )
+            )
+        ]
+        self.assertEqual(len(owner_queries), 8)
+        for query, parameters in owner_queries:
+            with self.subTest(query=query):
+                self.assertIn("user_id = %s", query)
+                self.assertIn("user-a", parameters)
+
+    def test_scheduler_queue_items_is_the_explicit_cross_tenant_read(self) -> None:
+        cursor = RecordingCursor(
+            many=[[{"payload": {"id": "queue-a"}}, {"payload": {"id": "queue-b"}}]]
+        )
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            items = store.scheduler_queue_items(limit=2)
+
+        self.assertEqual([item["id"] for item in items], ["queue-a", "queue-b"])
+        query, parameters = cursor.executions[-1]
+        self.assertNotIn("user_id =", query)
+        self.assertEqual(parameters, (2,))
+
+    def test_legacy_rows_require_an_explicit_owner_before_any_update(self) -> None:
+        cursor = RecordingCursor(one=[{"has_legacy": True}])
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+                store.migrate_legacy_owner(None)
+
+        self.assertFalse(any(query.startswith("UPDATE ") for query, _ in cursor.executions))
+
+    def test_legacy_migration_assigns_one_owner_and_makes_all_owner_columns_mandatory(
+        self,
+    ) -> None:
+        cursor = RecordingCursor(one=[{"has_legacy": True}])
+        store, connection = self._store(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.migrate_legacy_owner("legacy-42")
+
+        owned_tables = {
+            "queue_items",
+            "runs",
+            "conversations",
+            "chat_messages",
+            "pipeline_runs",
+            "pipeline_agent_configs",
+            "trend_reports",
+            "funnel_events",
+            "agent_events",
+            "artifact_records",
+        }
+        updated_tables = {
+            query.split()[1]
+            for query, parameters in cursor.executions
+            if query.startswith("UPDATE ") and parameters == ("user-legacy-42", "user-legacy-42")
+        }
+        owner_updates = [
+            query for query, _ in cursor.executions if query.startswith("UPDATE ")
+        ]
+        mandatory_tables = {
+            query.split()[2]
+            for query, _ in cursor.executions
+            if query.startswith("ALTER TABLE ") and "ALTER COLUMN user_id SET NOT NULL" in query
+        }
+        nonempty_tables = {
+            table
+            for table in owned_tables
+            if any(
+                f"ALTER TABLE {table}" in query and "CHECK (btrim(user_id) <> '')" in query
+                for query, _ in cursor.executions
+            )
+        }
+        self.assertEqual(updated_tables, owned_tables)
+        self.assertTrue(all("%s::text" in query for query in owner_updates))
+        self.assertEqual(mandatory_tables, owned_tables)
+        self.assertEqual(nonempty_tables, owned_tables)
+
+    def test_schema_registers_artifacts_and_tenant_unique_keys(self) -> None:
+        cursor = RecordingCursor()
+        store = PostgresStore("postgresql://unused")
+        connection = RecordingConnection(cursor)
+
+        with patch.object(store, "_connect", return_value=connection):
+            store.ensure_schema()
+
+        applied_sql = " ".join(query for query, _ in cursor.executions)
+        self.assertIn("CREATE TABLE IF NOT EXISTS artifact_records", applied_sql)
+        self.assertIn(
+            "conversations_user_session_idx ON conversations (user_id, session_number)",
+            applied_sql,
+        )
+        self.assertIn(
+            "trend_reports_user_date_idx ON trend_reports (user_id, report_date)",
+            applied_sql,
+        )
+        for table in (
+            "conversations",
+            "chat_messages",
+            "pipeline_runs",
+            "pipeline_agent_configs",
+            "trend_reports",
+            "funnel_events",
+            "agent_events",
+            "artifact_records",
+        ):
+            with self.subTest(table=table):
+                self.assertIn(f"{table}_user_id_idx ON {table} (user_id", applied_sql)
+
+    def test_blank_legacy_owner_setting_is_treated_as_absent(self) -> None:
+        self.assertIsNone(Settings(legacy_owner_x_user_id="   ").legacy_owner_x_user_id)
 
 
 def auth_headers(store, dashboard_auth, user_id: str, x_user_id: str) -> dict[str, str]:
