@@ -42,22 +42,18 @@ class PostgresStore:
         self.database_url = database_url
         self._schema_ready = False
 
-    def bootstrap(self, legacy_owner_x_user_id: str | None) -> None:
+    def bootstrap(self) -> None:
         """Apply schema and ownership migration atomically before the store is cached."""
         if self._schema_ready:
             return
         with self._connect() as connection, connection.cursor() as cursor:
             self._create_additive_schema(cursor)
-            self._apply_tenant_ownership(cursor, legacy_owner_x_user_id)
+            self._apply_tenant_ownership(cursor)
         self._schema_ready = True
 
     def ensure_schema(self) -> None:
-        """Bootstrap an empty/already-migrated database without a legacy owner."""
-        self.bootstrap(None)
-
-    def migrate_legacy_owner(self, x_user_id: str | None) -> None:
-        """Compatibility entry point for callers that explicitly run owner migration."""
-        self.bootstrap(x_user_id)
+        """Bootstrap an empty or already tenant-owned database."""
+        self.bootstrap()
 
     def ensure_trend_reports_schema(self) -> None:
         """Trend Radar uses the same atomic application schema bootstrap."""
@@ -227,7 +223,7 @@ class PostgresStore:
         )
 
     @staticmethod
-    def _apply_tenant_ownership(cursor, x_user_id: str | None) -> None:
+    def _apply_tenant_ownership(cursor) -> None:
         ownerless = "(user_id IS NULL OR btrim(user_id) = '')"
         cursor.execute(
             """
@@ -243,36 +239,11 @@ class PostgresStore:
         )
         cursor.execute(f"SELECT {legacy_checks} AS has_legacy")
         has_legacy = bool(cursor.fetchone()["has_legacy"])
-        normalized_x_user_id = x_user_id.strip() if x_user_id else ""
-        if has_legacy and not normalized_x_user_id:
-            raise RuntimeError(
-                "LEGACY_OWNER_X_USER_ID is required before migrating shared legacy data."
-            )
-
         if has_legacy:
-            user_id = f"user-{normalized_x_user_id}"
-            cursor.execute(
-                "INSERT INTO users (id, payload) VALUES (%s, %s) "
-                "ON CONFLICT (id) DO NOTHING",
-                (
-                    user_id,
-                    Jsonb(
-                        {
-                            "id": user_id,
-                            "xUserId": normalized_x_user_id,
-                            "username": "legacy-owner",
-                            "name": "Legacy owner",
-                        }
-                    ),
-                ),
+            raise RuntimeError(
+                "Ownerless tenant data cannot be reassigned automatically; "
+                "start with a clean database."
             )
-            for table in sorted(TENANT_STATE_TABLES):
-                cursor.execute(
-                    f"UPDATE {table} SET user_id = %s, "
-                    "payload = payload || jsonb_build_object('userId', %s::text) "
-                    f"WHERE {ownerless}",
-                    (user_id, user_id),
-                )
 
         PostgresStore._normalize_pipeline_agent_configs(cursor)
 

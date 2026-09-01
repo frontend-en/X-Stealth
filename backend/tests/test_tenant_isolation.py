@@ -21,6 +21,7 @@ from src.agent.harness import AgentHarness  # noqa: E402
 from src.api.app import (  # noqa: E402
     AUTH_COOKIE_NAME,
     PASSWORD_GATE_COOKIE_NAME,
+    _bootstrap_store,
     app,
     get_artifact_service,
     get_pipeline_orchestrator,
@@ -94,13 +95,13 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         connection = RecordingConnection(cursor)
         return store, connection
 
-    def test_bootstrap_refuses_legacy_rows_before_caching_or_destructive_ddl(self) -> None:
+    def test_bootstrap_refuses_ownerless_rows_before_caching_or_destructive_ddl(self) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": True}])
         store, connection = self._store(cursor, schema_ready=False)
 
         with patch.object(store, "_connect", return_value=connection):
-            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
-                store.bootstrap(None)
+            with self.assertRaisesRegex(RuntimeError, "Ownerless tenant data"):
+                store.bootstrap()
 
         queries = [query for query, _ in cursor.executions]
         self.assertFalse(store._schema_ready)
@@ -112,7 +113,7 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         store, connection = self._store(cursor, schema_ready=False)
 
         with patch.object(store, "_connect", return_value=connection):
-            store.bootstrap(None)
+            store.bootstrap()
 
         queries = [query for query, _ in cursor.executions]
         drop_position = next(
@@ -137,19 +138,24 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
             )
         )
 
-    def test_blank_legacy_owners_are_detected_and_backfilled(self) -> None:
+    def test_blank_owners_are_detected_and_never_reassigned(self) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": True}])
         store, connection = self._store(cursor, schema_ready=False)
 
         with patch.object(store, "_connect", return_value=connection):
-            store.bootstrap("legacy-42")
+            with self.assertRaisesRegex(RuntimeError, "Ownerless tenant data"):
+                store.bootstrap()
 
         scan_query = next(
             query for query, _ in cursor.executions if query.startswith("SELECT EXISTS")
         )
-        updates = [query for query, _ in cursor.executions if query.startswith("UPDATE ")]
         self.assertIn("btrim(user_id) = ''", scan_query)
-        self.assertTrue(all("btrim(user_id) = ''" in query for query in updates))
+        self.assertFalse(
+            any(
+                query.startswith("UPDATE ") and parameters
+                for query, parameters in cursor.executions
+            )
+        )
 
     def test_x_oauth_account_reads_bind_the_authenticated_owner(self) -> None:
         cursor = RecordingCursor(one=[None], many=[[]])
@@ -358,69 +364,6 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
         self.assertIn("INSERT INTO queue_items", query)
         self.assertEqual(parameters["user_id"], "user-a")
 
-    def test_legacy_rows_require_an_explicit_owner_before_any_update(self) -> None:
-        cursor = RecordingCursor(one=[{"has_legacy": True}])
-        store, connection = self._store(cursor, schema_ready=False)
-
-        with patch.object(store, "_connect", return_value=connection):
-            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
-                store.bootstrap(None)
-
-        self.assertFalse(
-            any("jsonb_build_object('userId'" in query for query, _ in cursor.executions)
-        )
-
-    def test_legacy_migration_assigns_one_owner_and_makes_all_owner_columns_mandatory(
-        self,
-    ) -> None:
-        cursor = RecordingCursor(one=[{"has_legacy": True}])
-        store, connection = self._store(cursor, schema_ready=False)
-
-        with patch.object(store, "_connect", return_value=connection):
-            store.bootstrap("legacy-42")
-
-        owned_tables = {
-            "queue_items",
-            "runs",
-            "conversations",
-            "chat_messages",
-            "pipeline_runs",
-            "pipeline_agent_configs",
-            "trend_reports",
-            "funnel_events",
-            "agent_events",
-            "artifact_records",
-            "x_accounts",
-        }
-        updated_tables = {
-            query.split()[1]
-            for query, parameters in cursor.executions
-            if query.startswith("UPDATE ") and parameters == ("user-legacy-42", "user-legacy-42")
-        }
-        owner_updates = [
-            query
-            for query, parameters in cursor.executions
-            if query.startswith("UPDATE ")
-            and parameters == ("user-legacy-42", "user-legacy-42")
-        ]
-        mandatory_tables = {
-            query.split()[2]
-            for query, _ in cursor.executions
-            if query.startswith("ALTER TABLE ") and "ALTER COLUMN user_id SET NOT NULL" in query
-        }
-        nonempty_tables = {
-            table
-            for table in owned_tables
-            if any(
-                f"ALTER TABLE {table}" in query and "CHECK (btrim(user_id) <> '')" in query
-                for query, _ in cursor.executions
-            )
-        }
-        self.assertEqual(updated_tables, owned_tables)
-        self.assertTrue(all("%s::text" in query for query in owner_updates))
-        self.assertEqual(mandatory_tables, owned_tables)
-        self.assertEqual(nonempty_tables, owned_tables)
-
     def test_schema_registers_artifacts_and_tenant_unique_keys(self) -> None:
         cursor = RecordingCursor(one=[{"has_legacy": False}])
         store = PostgresStore("postgresql://unused")
@@ -456,23 +399,35 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
                     applied_sql,
                 )
 
-    def test_blank_legacy_owner_setting_is_treated_as_absent(self) -> None:
-        self.assertIsNone(Settings(legacy_owner_x_user_id="   ").legacy_owner_x_user_id)
-
-
 class ApplicationBootstrapTests(unittest.TestCase):
+    def test_application_bootstraps_store_without_an_owner_override(self) -> None:
+        class RecordingStore:
+            def __init__(self) -> None:
+                self.bootstrap_calls: list[tuple[object, ...]] = []
+
+            def bootstrap(self, *args: object) -> None:
+                self.bootstrap_calls.append(args)
+
+        recording_store = RecordingStore()
+
+        with patch("src.api.app.PostgresStore", return_value=recording_store):
+            result = _bootstrap_store(Settings(_env_file=None))
+
+        self.assertIs(result, recording_store)
+        self.assertEqual(recording_store.bootstrap_calls, [()])
+
     def test_health_first_request_cannot_cache_a_store_that_skipped_owner_migration(self) -> None:
         class RefusingStore:
             def __init__(self) -> None:
                 self.ensure_calls = 0
-                self.bootstrap_calls: list[str | None] = []
+                self.bootstrap_calls = 0
 
             def ensure_schema(self) -> None:
                 self.ensure_calls += 1
 
-            def bootstrap(self, legacy_owner_x_user_id: str | None) -> None:
-                self.bootstrap_calls.append(legacy_owner_x_user_id)
-                raise RuntimeError("LEGACY_OWNER_X_USER_ID is required")
+            def bootstrap(self) -> None:
+                self.bootstrap_calls += 1
+                raise RuntimeError("Ownerless tenant data cannot be reassigned automatically")
 
         refusing_store = RefusingStore()
         app.dependency_overrides[get_settings] = lambda: Settings()
@@ -481,9 +436,9 @@ class ApplicationBootstrapTests(unittest.TestCase):
 
         try:
             with patch("src.api.app.PostgresStore", return_value=refusing_store):
-                with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+                with self.assertRaisesRegex(RuntimeError, "Ownerless tenant data"):
                     TestClient(app).get("/api/v1/health")
-            self.assertEqual(refusing_store.bootstrap_calls, [None])
+            self.assertEqual(refusing_store.bootstrap_calls, 1)
             self.assertEqual(refusing_store.ensure_calls, 0)
             self.assertFalse(hasattr(app.state, "store"))
         finally:

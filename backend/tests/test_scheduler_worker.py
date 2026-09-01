@@ -210,11 +210,11 @@ class SchedulerWorkerTests(unittest.TestCase):
 
     def test_worker_refuses_to_start_when_owner_bootstrap_fails(self) -> None:
         class RefusingStore(InMemoryStore):
-            def bootstrap(self, _legacy_owner_x_user_id: str | None) -> None:
-                raise RuntimeError("LEGACY_OWNER_X_USER_ID is required")
+            def bootstrap(self) -> None:
+                raise RuntimeError("Ownerless tenant data cannot be reassigned automatically")
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            with self.assertRaisesRegex(RuntimeError, "LEGACY_OWNER_X_USER_ID"):
+            with self.assertRaisesRegex(RuntimeError, "Ownerless tenant data"):
                 SchedulerWorker(self._settings(Path(temp_dir)), RefusingStore())
 
     def test_respects_publish_interval(self) -> None:

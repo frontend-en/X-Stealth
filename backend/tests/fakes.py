@@ -35,7 +35,7 @@ class InMemoryStore:
     def ensure_schema(self) -> None:
         return None
 
-    def bootstrap(self, _legacy_owner_x_user_id: str | None) -> None:
+    def bootstrap(self) -> None:
         return None
 
     def upsert_queue_item(self, payload: dict[str, Any]) -> None:

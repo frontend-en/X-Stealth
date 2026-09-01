@@ -85,7 +85,7 @@ def _cors_origins() -> list[str]:
 
 def _bootstrap_store(settings: Settings) -> PostgresStore:
     store = PostgresStore(settings.database_url)
-    store.bootstrap(settings.legacy_owner_x_user_id)
+    store.bootstrap()
     return store
 
 

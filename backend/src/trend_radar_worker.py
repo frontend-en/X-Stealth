@@ -25,7 +25,7 @@ class TrendRadarWorker:
     ) -> None:
         self.settings = settings
         self.store = store or PostgresStore(settings.database_url)
-        self.store.bootstrap(settings.legacy_owner_x_user_id)
+        self.store.bootstrap()
         self.service_factory = service_factory
         self.log = logger.bind(component="trend_radar_worker")
 

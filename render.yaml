@@ -24,8 +24,6 @@ services:
         value: "true"
       - key: DATABASE_URL
         sync: false
-      - key: LEGACY_OWNER_X_USER_ID
-        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL
@@ -58,8 +56,6 @@ services:
       - key: HEADLESS
         value: "true"
       - key: DATABASE_URL
-        sync: false
-      - key: LEGACY_OWNER_X_USER_ID
         sync: false
       - key: OPENAI_API_KEY
         sync: false
