@@ -18,7 +18,6 @@ RUN mkdir -p logs data && \
 
 # Copy application code
 COPY --chown=botuser:botuser src/ ./src/
-COPY --chown=botuser:botuser data/ ./data/
 
 # Environment
 ENV PYTHONUNBUFFERED=1 \
