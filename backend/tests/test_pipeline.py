@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import unittest
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from src.agent.pipeline import OpenAIStageClient, PipelineOrchestrator, StageResult
-from src.api.schemas import PipelineStage, PipelineUsage, PostCandidate, TrendReport, UpdatePipelineAgentRequest
+from pydantic import ValidationError
+
+from src.api.schemas import (
+    CreateChatMessageRequest,
+    CreateConversationRequest,
+    CreatePipelineDraftRequest,
+    PipelineStage,
+    PipelineUsage,
+    PostCandidate,
+    TrendReport,
+    UpdatePipelineAgentRequest,
+)
 from src.config import Settings
 from src.services.queue_service import QueueService
 from tests.fakes import InMemoryStore
@@ -21,9 +32,52 @@ class FakeStageClient:
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
-    def _orchestrator(self, client: FakeStageClient | None = None, store: InMemoryStore | None = None):
+    def _orchestrator(
+        self,
+        client: FakeStageClient | None = None,
+        store: InMemoryStore | None = None,
+        *,
+        user_id: str = "user-a",
+    ):
         state = store or InMemoryStore()
-        return PipelineOrchestrator(Settings(), QueueService(state), store=state, client=client or FakeStageClient()), state
+        return PipelineOrchestrator(Settings(), state, user_id=user_id, client=client or FakeStageClient()), state
+
+    async def test_pipeline_orchestrator_rejects_a_blank_owner(self) -> None:
+        with self.assertRaisesRegex(ValueError, "non-empty user_id"):
+            PipelineOrchestrator(Settings(), InMemoryStore(), user_id="   ", client=FakeStageClient())
+
+    async def test_persisted_pipeline_records_carry_the_server_owner(self) -> None:
+        orchestrator, store = self._orchestrator(user_id="user-a")
+
+        conversation = orchestrator.create_conversation("Owned session")
+        message, run = orchestrator.start(conversation.id, "Draft a safe post")
+
+        self.assertEqual(conversation.userId, "user-a")
+        self.assertEqual(message.userId, "user-a")
+        self.assertEqual(run.userId, "user-a")
+        self.assertEqual(store.tables["conversations"][conversation.id]["userId"], "user-a")
+        self.assertEqual(store.tables["chat_messages"][message.id]["userId"], "user-a")
+        self.assertEqual(store.tables["pipeline_runs"][run.id]["userId"], "user-a")
+        await orchestrator.tasks[run.id]
+
+    async def test_pipeline_create_requests_reject_client_supplied_owner(self) -> None:
+        with self.assertRaises(ValidationError):
+            CreateConversationRequest.model_validate({"title": "Owned", "userId": "attacker"})
+        with self.assertRaises(ValidationError):
+            CreateChatMessageRequest.model_validate({"content": "Draft", "userId": "attacker"})
+        with self.assertRaises(ValidationError):
+            CreatePipelineDraftRequest.model_validate({"candidateId": "candidate-1", "userId": "attacker"})
+        with self.assertRaises(ValidationError):
+            UpdatePipelineAgentRequest.model_validate(
+                {
+                    "name": "Injected",
+                    "russianName": "Внедрённый",
+                    "role": "Недопустимый владелец",
+                    "description": "Проверка границы публичной схемы.",
+                    "instructions": "Не принимать userId от клиента.",
+                    "userId": "attacker",
+                }
+            )
 
     async def test_normalize_result_truncates_overlong_candidate(self) -> None:
         result = StageResult.model_validate(
@@ -87,7 +141,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(finished.usage.totalCostUsd, 0.01175)
 
     async def test_pipeline_persists_a_human_gated_draft(self) -> None:
-        orchestrator, _ = self._orchestrator()
+        orchestrator, store = self._orchestrator()
         conversation = orchestrator.create_conversation("Test")
         _, run = orchestrator.start(conversation.id, "Draft a B2B post")
         await orchestrator.tasks[run.id]
@@ -97,9 +151,14 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finished.status, "completed")
         self.assertEqual(finished.progress, 100)
 
-        draft = orchestrator.create_draft(run.id, "candidate-1")
+        draft = orchestrator.create_draft(
+            run.id,
+            "candidate-1",
+            queue_service=QueueService(store, user_id="user-a"),
+        )
         self.assertEqual(draft.status, "draft")
-        self.assertEqual(orchestrator.queue_service.get_item(draft.id).text, finished.candidates[0].text)
+        self.assertEqual(draft.userId, "user-a")
+        self.assertEqual(QueueService(store, user_id="user-a").get_item(draft.id).text, finished.candidates[0].text)
 
     async def test_completion_event_is_published_after_chief_message_is_saved(self) -> None:
         orchestrator, _ = self._orchestrator()
@@ -164,6 +223,41 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(item for item in second_run.stages if item.id == "ghostwriter").name, "New Draft Specialist")
         await orchestrator.tasks[first_run.id]
         await orchestrator.tasks[second_run.id]
+
+    async def test_default_agent_configs_are_templates_and_only_owner_overrides_are_persisted(self) -> None:
+        store = InMemoryStore()
+        owner_a, _ = self._orchestrator(store=store, user_id="user-a")
+        owner_b, _ = self._orchestrator(store=store, user_id="user-b")
+
+        self.assertEqual(store.tables["pipeline_agent_configs"], {})
+        default_name = next(item.name for item in owner_b.list_agent_configs() if item.id == "ghostwriter")
+        owner_a.update_agent_config(
+            "ghostwriter",
+            UpdatePipelineAgentRequest(
+                name="User A Ghostwriter",
+                russianName="Автор A",
+                role="Готовит варианты для A",
+                description="Приватная настройка владельца A.",
+                instructions="Пиши только в стиле владельца A.",
+            ),
+        )
+        owner_b.update_agent_config(
+            "ghostwriter",
+            UpdatePipelineAgentRequest(
+                name="User B Ghostwriter",
+                russianName="Автор B",
+                role="Готовит варианты для B",
+                description="Приватная настройка владельца B.",
+                instructions="Пиши только в стиле владельца B.",
+            ),
+        )
+
+        overrides = list(store.tables["pipeline_agent_configs"].values())
+        self.assertEqual(len(overrides), 2)
+        self.assertEqual({item["userId"] for item in overrides}, {"user-a", "user-b"})
+        self.assertEqual(next(item.name for item in owner_a.list_agent_configs() if item.id == "ghostwriter"), "User A Ghostwriter")
+        self.assertNotEqual(default_name, "User B Ghostwriter")
+        self.assertEqual(next(item.name for item in owner_b.list_agent_configs() if item.id == "ghostwriter"), "User B Ghostwriter")
 
     async def test_viral_writing_framework_is_injected_for_editorial_stages(self) -> None:
         orchestrator, _ = self._orchestrator()
@@ -230,8 +324,27 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         third = restarted.create_conversation("Third")
         self.assertEqual(third.sessionNumber, 3)
 
+    async def test_pipeline_store_reads_writes_and_session_numbers_are_owner_scoped(self) -> None:
+        store = InMemoryStore()
+        owner_a, _ = self._orchestrator(store=store, user_id="user-a")
+        owner_b, _ = self._orchestrator(store=store, user_id="user-b")
+
+        conversation_a = owner_a.create_conversation("User A")
+        _, run_a = owner_a.start(conversation_a.id, "Draft for A")
+        conversation_b = owner_b.create_conversation("User B")
+
+        listed_b, total_b = owner_b.list_conversations(limit=50, offset=0)
+        self.assertEqual(conversation_a.sessionNumber, 1)
+        self.assertEqual(conversation_b.sessionNumber, 1)
+        self.assertEqual([item.id for item in listed_b], [conversation_b.id])
+        self.assertEqual(total_b, 1)
+        self.assertIsNone(owner_b.get_conversation(conversation_a.id))
+        self.assertIsNone(owner_b.get_run(run_a.id))
+        self.assertFalse(owner_b.delete_conversation(conversation_a.id))
+        await owner_a.tasks[run_a.id]
+
     async def test_pipeline_prompt_contains_fresh_trend_radar_context(self) -> None:
-        orchestrator, _ = self._orchestrator()
+        orchestrator, store = self._orchestrator()
         now = datetime.now(timezone.utc)
         report = TrendReport(
             id="trend-today",
@@ -243,7 +356,14 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             createdAt=now,
             updatedAt=now,
         )
-        orchestrator.trend_reports.save(report)
+        store.upsert(
+            "trend_reports",
+            {**report.model_dump(mode="json"), "userId": "user-a"},
+            report_date=report.reportDate,
+            created_at=report.createdAt,
+            status=report.status,
+            user_id="user-a",
+        )
         conversation = orchestrator.create_conversation("Test")
         _, run = orchestrator.start(conversation.id, "Draft a post")
         await orchestrator.tasks[run.id]
@@ -251,6 +371,40 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         prompt = json.loads(orchestrator._prompt(run, "Draft a post", PipelineStage(id="chief", name="Chief", role="Chief")))
         self.assertTrue(prompt["trendRadar"]["available"])
         self.assertEqual(prompt["trendRadar"]["topic"], "AI-автоматизация")
+
+    async def test_pipeline_prompt_uses_only_the_owner_trend_context(self) -> None:
+        store = InMemoryStore()
+        owner_b, _ = self._orchestrator(store=store, user_id="user-b")
+        now = datetime.now(timezone.utc)
+        report_date = now.astimezone(ZoneInfo(owner_b.settings.trend_radar_timezone)).date().isoformat()
+        for user_id, topic, created_at in (
+            ("user-b", "User B trend", now),
+            ("user-a", "User A private trend", now + timedelta(microseconds=1)),
+        ):
+            report = TrendReport(
+                id=f"trend-{user_id}",
+                reportDate=report_date,
+                status="completed",
+                topic=topic,
+                pipelineContext=json.dumps({"topic": topic, "sources": []}),
+                createdAt=created_at,
+                updatedAt=created_at,
+            )
+            store.upsert(
+                "trend_reports",
+                {**report.model_dump(mode="json"), "userId": user_id},
+                report_date=report.reportDate,
+                created_at=report.createdAt,
+                status=report.status,
+                user_id=user_id,
+            )
+
+        conversation = owner_b.create_conversation("Test")
+        _, run = owner_b.start(conversation.id, "Draft a post")
+        prompt = json.loads(owner_b._prompt(run, "Draft a post", PipelineStage(id="chief", name="Chief", role="Chief")))
+
+        self.assertEqual(prompt["trendRadar"]["topic"], "User B trend")
+        await owner_b.tasks[run.id]
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 QueueItemStatus = Literal[
@@ -276,6 +276,7 @@ ChatRole = Literal["user", "assistant"]
 
 class Conversation(BaseModel):
     id: str
+    userId: str
     sessionNumber: int = Field(ge=1)
     title: str
     createdAt: datetime
@@ -285,6 +286,7 @@ class Conversation(BaseModel):
 
 class ChatMessage(BaseModel):
     id: str
+    userId: str
     conversationId: str
     role: ChatRole
     content: str = Field(max_length=4000)
@@ -386,6 +388,8 @@ class PipelineAgentConfig(BaseModel):
 class UpdatePipelineAgentRequest(BaseModel):
     """The mutable subset of a pipeline agent configuration."""
 
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=80)
     russianName: str = Field(min_length=1, max_length=120)
     role: str = Field(min_length=1, max_length=240)
@@ -431,6 +435,7 @@ class PipelineStage(BaseModel):
 
 class PipelineRun(BaseModel):
     id: str
+    userId: str
     conversationId: str
     messageId: str
     status: PipelineRunStatus = "queued"
@@ -460,6 +465,8 @@ class ConversationListResponse(BaseModel):
 
 
 class CreateConversationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     title: str = Field(default="Новый AI-диалог", min_length=1, max_length=120)
 
 
@@ -469,6 +476,8 @@ class CreateConversationResponse(BaseModel):
 
 
 class CreateChatMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     content: str = Field(min_length=1, max_length=4000)
 
 
@@ -478,6 +487,8 @@ class StartPipelineResponse(BaseModel):
 
 
 class CreatePipelineDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     candidateId: str
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None

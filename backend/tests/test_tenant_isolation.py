@@ -438,12 +438,20 @@ class TenantIsolationTests(unittest.TestCase):
 
         self.store = InMemoryStore()
         self.dashboard_auth = DashboardAuth()
-        self.orchestrator = PipelineOrchestrator(self.settings, store=self.store, client=FakeStageClient())
+        self.orchestrators = {
+            user_id: PipelineOrchestrator(
+                self.settings,
+                self.store,
+                user_id=user_id,
+                client=FakeStageClient(),
+            )
+            for user_id in ("user-a", "user-b")
+        }
         self.trend_radar = TrendRadarService(self.settings, self.store)
         app.state.store = self.store
+        app.state.pipeline_orchestrators = self.orchestrators
         app.state.dashboard_auth = self.dashboard_auth
         app.dependency_overrides[get_settings] = lambda: self.settings
-        app.dependency_overrides[get_pipeline_orchestrator] = lambda: self.orchestrator
         app.dependency_overrides[get_trend_radar_service] = lambda: self.trend_radar
         app.dependency_overrides[get_artifact_service] = lambda: ArtifactService(self.settings)
         self.client = TestClient(app)
@@ -452,6 +460,7 @@ class TenantIsolationTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         app.dependency_overrides.clear()
+        del app.state.pipeline_orchestrators
         del app.state.store
         self.temp_dir.cleanup()
 

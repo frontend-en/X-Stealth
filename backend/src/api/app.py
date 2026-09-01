@@ -232,10 +232,20 @@ def get_agent_harness(
 def get_pipeline_orchestrator(
     settings: Annotated[Settings, Depends(get_settings)],
     store: Annotated[PostgresStore, Depends(get_store)],
+    user: Annotated[dict, Depends(get_current_user)],
 ) -> PipelineOrchestrator:
-    if not hasattr(app.state, "pipeline_orchestrator"):
-        app.state.pipeline_orchestrator = PipelineOrchestrator(settings, store=store)
-    return app.state.pipeline_orchestrator
+    orchestrators: dict[str, PipelineOrchestrator] | None = getattr(
+        app.state, "pipeline_orchestrators", None
+    )
+    if orchestrators is None:
+        orchestrators = {}
+        app.state.pipeline_orchestrators = orchestrators
+    user_id = user["id"]
+    orchestrator = orchestrators.get(user_id)
+    if orchestrator is None:
+        orchestrator = PipelineOrchestrator(settings, store, user_id=user_id)
+        orchestrators[user_id] = orchestrator
+    return orchestrator
 
 
 def get_trend_radar_service(
@@ -791,6 +801,8 @@ async def retry_pipeline_run(
     run_id: str,
     orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
 ) -> PipelineRun:
+    if orchestrator.get_run(run_id) is None:
+        raise api_error(404, "NOT_FOUND", "Pipeline run was not found.", {"pipelineRunId": run_id})
     try:
         return orchestrator.retry(run_id)
     except ValueError as exc:
@@ -804,6 +816,8 @@ def create_pipeline_draft(
     orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
     queue_service: Annotated[QueueService, Depends(get_queue_service)],
 ) -> CreatePipelineDraftResponse:
+    if orchestrator.get_run(run_id) is None:
+        raise api_error(404, "NOT_FOUND", "Pipeline run was not found.", {"pipelineRunId": run_id})
     try:
         item = orchestrator.create_draft(
             run_id,

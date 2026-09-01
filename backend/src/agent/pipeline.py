@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -22,12 +23,12 @@ from src.api.schemas import (
     PipelineStage,
     PipelineUsage,
     PostCandidate,
+    TrendReport,
     UpdatePipelineAgentRequest,
 )
 from src.config import Settings
 from src.database import PostgresStore
 from src.services.queue_service import QueueService
-from src.services.trend_radar import TrendReportStore
 
 
 DEFAULT_AGENT_CONFIGS = (
@@ -334,49 +335,75 @@ class OpenAIStageClient:
 class PipelineStore:
     """PostgreSQL persistence for pipeline conversations and runs."""
 
-    def __init__(self, store: PostgresStore) -> None:
+    def __init__(self, store: PostgresStore, user_id: str) -> None:
+        if not user_id or not user_id.strip():
+            raise ValueError("A non-empty user_id is required for pipeline state")
         self.store = store
+        self.user_id = user_id
         self._lock = RLock()
 
     def save_conversation(self, item: Conversation) -> None:
         self.store.upsert(
             "conversations", item.model_dump(mode="json"), session_number=item.sessionNumber,
-            updated_at=item.updatedAt, deleted_at=item.deletedAt,
+            updated_at=item.updatedAt, deleted_at=item.deletedAt, user_id=self.user_id,
         )
 
     def save_message(self, item: ChatMessage) -> None:
         self.store.upsert(
-            "chat_messages", item.model_dump(mode="json"), conversation_id=item.conversationId, created_at=item.createdAt
+            "chat_messages", item.model_dump(mode="json"), conversation_id=item.conversationId,
+            created_at=item.createdAt, user_id=self.user_id,
         )
 
     def save_run(self, item: PipelineRun) -> None:
         self.store.upsert(
             "pipeline_runs", item.model_dump(mode="json"), conversation_id=item.conversationId,
-            updated_at=item.updatedAt, status=item.status,
+            updated_at=item.updatedAt, status=item.status, user_id=self.user_id,
         )
 
     def save_agent_config(self, item: PipelineAgentConfig) -> None:
-        self.store.upsert("pipeline_agent_configs", item.model_dump(mode="json"), updated_at=item.updatedAt)
-
-    def ensure_agent_configs(self) -> None:
-        with self._lock:
-            existing = {item.id for item in self.agent_configs()}
-            now = _now()
-            for raw in DEFAULT_AGENT_CONFIGS:
-                if raw["id"] not in existing:
-                    self.save_agent_config(PipelineAgentConfig(**raw, updatedAt=now))
+        record_id = self._agent_config_record_id(item.id)
+        self.store.upsert(
+            "pipeline_agent_configs",
+            {
+                **item.model_dump(mode="json"),
+                "id": record_id,
+                "agentId": item.id,
+                "userId": self.user_id,
+            },
+            updated_at=item.updatedAt,
+            user_id=self.user_id,
+        )
 
     def agent_configs(self) -> list[PipelineAgentConfig]:
+        overrides = {
+            item.id: item
+            for raw in self.store.list("pipeline_agent_configs", order_by="id", user_id=self.user_id)
+            if (item := self._agent_config_from_row(raw))
+        }
+        template_updated_at = datetime(1970, 1, 1, tzinfo=timezone.utc)
         configs = [
-            item
-            for raw in self.store.list("pipeline_agent_configs", order_by="id")
-            if (item := PipelineAgentConfig.model_validate(raw))
+            overrides.get(raw["id"], PipelineAgentConfig(**raw, updatedAt=template_updated_at))
+            for raw in DEFAULT_AGENT_CONFIGS
         ]
         return sorted(configs, key=lambda item: item.sequence)
 
     def agent_config(self, agent_id: str) -> PipelineAgentConfig | None:
-        raw = self.store.get("pipeline_agent_configs", agent_id)
-        return PipelineAgentConfig.model_validate(raw) if raw else None
+        raw = self.store.get(
+            "pipeline_agent_configs",
+            self._agent_config_record_id(agent_id),
+            user_id=self.user_id,
+        )
+        if raw:
+            return self._agent_config_from_row(raw)
+        template = next((item for item in DEFAULT_AGENT_CONFIGS if item["id"] == agent_id), None)
+        return PipelineAgentConfig(**template, updatedAt=datetime(1970, 1, 1, tzinfo=timezone.utc)) if template else None
+
+    def _agent_config_record_id(self, agent_id: str) -> str:
+        return f"pipeline-agent-config:{self.user_id}:{agent_id}"
+
+    @staticmethod
+    def _agent_config_from_row(raw: dict[str, Any]) -> PipelineAgentConfig:
+        return PipelineAgentConfig.model_validate({**raw, "id": raw.get("agentId", raw["id"])})
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         return self._conversations().get(conversation_id)
@@ -440,37 +467,54 @@ class PipelineStore:
     def _all_conversations(self) -> dict[str, Conversation]:
         return {
             item.id: item
-            for raw in self.store.list("conversations", order_by="updated_at DESC, id DESC")
+            for raw in self.store.list(
+                "conversations", order_by="updated_at DESC, id DESC", user_id=self.user_id
+            )
             if (item := Conversation.model_validate(raw))
         }
 
     def messages(self) -> dict[str, ChatMessage]:
-        return {item.id: item for raw in self.store.list("chat_messages", order_by="created_at ASC, id ASC") if (item := ChatMessage.model_validate(raw))}
+        return {
+            item.id: item
+            for raw in self.store.list(
+                "chat_messages", order_by="created_at ASC, id ASC", user_id=self.user_id
+            )
+            if (item := ChatMessage.model_validate(raw))
+        }
 
     def runs(self) -> dict[str, PipelineRun]:
-        return {item.id: item for raw in self.store.list("pipeline_runs", order_by="updated_at DESC, id DESC") if (item := PipelineRun.model_validate(raw))}
+        return {
+            item.id: item
+            for raw in self.store.list(
+                "pipeline_runs", order_by="updated_at DESC, id DESC", user_id=self.user_id
+            )
+            if (item := PipelineRun.model_validate(raw))
+        }
 
 
 class PipelineOrchestrator:
     """Runs drafting stages and deliberately has no publishing dependency."""
 
-    def __init__(self, settings: Settings, store: PostgresStore, client: OpenAIStageClient | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        store: PostgresStore,
+        user_id: str,
+        client: OpenAIStageClient | None = None,
+    ) -> None:
         self.settings = settings
-        self.store = PipelineStore(store)
+        self.user_id = user_id
+        self.store = PipelineStore(store, user_id)
         self.client = client or OpenAIStageClient(settings)
-        self.trend_reports = TrendReportStore(store)
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
-        self.store.ensure_agent_configs()
         self.store.mark_incomplete_as_interrupted()
 
     def list_agent_configs(self) -> list[PipelineAgentConfig]:
-        self.store.ensure_agent_configs()
         return self.store.agent_configs()
 
     def update_agent_config(self, agent_id: str, request: UpdatePipelineAgentRequest) -> PipelineAgentConfig:
         with self.store._lock:
-            self.store.ensure_agent_configs()
             current = self.store.agent_config(agent_id)
             if current is None:
                 raise ValueError("Pipeline agent was not found.")
@@ -487,11 +531,12 @@ class PipelineOrchestrator:
     def create_conversation(self, title: str) -> Conversation:
         with self.store._lock:
             now = _now()
-            session_number = self.store.store.next_conversation_session_number() if self.store.store is not None else max(
+            session_number = self.store.store.next_conversation_session_number(self.user_id) if self.store.store is not None else max(
                 (item.sessionNumber for item in self.store._all_conversations().values()), default=0
             ) + 1
             item = Conversation(
                 id=_id("conversation"),
+                userId=self.user_id,
                 sessionNumber=session_number,
                 title=title.strip(),
                 createdAt=now,
@@ -546,10 +591,18 @@ class PipelineOrchestrator:
             raise ValueError("Conversation was not found.")
         content = content.strip()
         now = _now()
-        message = ChatMessage(id=_id("message"), conversationId=conversation_id, role="user", content=content, createdAt=now)
+        message = ChatMessage(
+            id=_id("message"),
+            userId=self.user_id,
+            conversationId=conversation_id,
+            role="user",
+            content=content,
+            createdAt=now,
+        )
         configs = self.list_agent_configs()
         run = PipelineRun(
             id=_id("pipeline"),
+            userId=self.user_id,
             conversationId=conversation_id,
             messageId=message.id,
             stages=[
@@ -685,6 +738,7 @@ class PipelineOrchestrator:
         self._save_run(run, "run_completed", publish=False)
         assistant = ChatMessage(
             id=_id("message"),
+            userId=self.user_id,
             conversationId=run.conversationId,
             role="assistant",
             content=run.finalRecommendation or "Pipeline завершён. Выберите вариант для черновика.",
@@ -726,7 +780,7 @@ class PipelineOrchestrator:
             for item in run.stages
             if item.status == "completed"
         ]
-        trend_report = self.trend_reports.latest_fresh(self.settings.trend_radar_timezone)
+        trend_report = self._latest_fresh_trend_report()
         trend_context: dict[str, Any] = {
             "available": False,
             "message": "Свежий отчёт Радара трендов недоступен; не выдавай устаревший контекст за текущий тренд.",
@@ -758,6 +812,21 @@ class PipelineOrchestrator:
             },
             ensure_ascii=False,
         )
+
+    def _latest_fresh_trend_report(self) -> TrendReport | None:
+        today = datetime.now(ZoneInfo(self.settings.trend_radar_timezone)).date().isoformat()
+        for raw in self.store.store.list(
+            "trend_reports",
+            user_id=self.user_id,
+            order_by="created_at DESC, id DESC",
+        ):
+            try:
+                report = TrendReport.model_validate(raw)
+            except Exception:
+                continue
+            if report.reportDate == today and report.status == "completed":
+                return report
+        return None
 
     @staticmethod
     def _sse(event_type: str, data: dict[str, Any]) -> str:
