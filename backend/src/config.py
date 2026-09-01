@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool = False
     dry_run: bool = True
     posting_enabled: bool = False
+    headless: bool = True
     database_url: str = "postgresql://x_autoposter:x_autoposter@localhost:55432/x_autoposter"
     frontend_base_url: str = "http://127.0.0.1:5173"
 

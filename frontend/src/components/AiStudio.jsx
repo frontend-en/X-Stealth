@@ -122,10 +122,12 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   const [agentConfigError, setAgentConfigError] = useState("");
   const [agentConfigNotice, setAgentConfigNotice] = useState("");
   const sourceRef = useRef(null);
+  const sourceGenerationRef = useRef(0);
 
-  const closeEventSource = useCallback((source = sourceRef.current) => {
+  const closeEventSource = useCallback((source = sourceRef.current, invalidate = true) => {
     source?.close();
     if (sourceRef.current === source) sourceRef.current = null;
+    if (invalidate) sourceGenerationRef.current += 1;
   }, []);
 
   const refreshSessions = useCallback(async () => {
@@ -140,31 +142,43 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
 
   const connect = useCallback((runId, conversationNumber = sessionNumber) => {
     closeEventSource();
+    const generation = sourceGenerationRef.current;
     const source = new EventSource(`${API_BASE_URL}/api/v1/pipeline-runs/${runId}/events`, { withCredentials: true });
     sourceRef.current = source;
+    const isCurrentGeneration = () => sourceGenerationRef.current === generation;
+    const refreshTerminalState = async () => {
+      try {
+        const [sessionsData, latestConversation] = await Promise.all([
+          getConversations(),
+          conversationNumber ? getConversationBySessionNumber(conversationNumber) : Promise.resolve(null)
+        ]);
+        if (!isCurrentGeneration()) return;
+        setSessions(sessionsData.items || []);
+        if (latestConversation) setConversation(latestConversation);
+      } catch {
+        // A replacement stream or unmount must never surface stale state.
+      }
+    };
     const update = (event) => {
+      if (!isCurrentGeneration()) return;
       const payload = JSON.parse(event.data);
       const next = payload.run || payload;
       setRun(next);
       if (["completed", "failed", "interrupted"].includes(next.status)) {
-        closeEventSource(source);
-        Promise.all([
-          refreshSessions(),
-          conversationNumber ? getConversationBySessionNumber(conversationNumber).then(setConversation) : Promise.resolve()
-        ]).catch(() => undefined);
+        closeEventSource(source, false);
+        void refreshTerminalState();
       }
     };
     ["snapshot", "run_started", "stage_started", "stage_completed", "stage_failed", "candidate_ready", "run_completed", "run_queued"].forEach((name) => source.addEventListener(name, update));
     source.onerror = async () => {
+      if (!isCurrentGeneration()) return;
       try {
         const next = await getPipelineRun(runId);
+        if (!isCurrentGeneration()) return;
         setRun(next);
         if (["completed", "failed", "interrupted"].includes(next.status)) {
-          closeEventSource(source);
-          await Promise.all([
-            refreshSessions(),
-            conversationNumber ? getConversationBySessionNumber(conversationNumber).then(setConversation) : Promise.resolve()
-          ]);
+          closeEventSource(source, false);
+          await refreshTerminalState();
         }
       } catch {
         // EventSource reconnects while the backend is available.

@@ -563,17 +563,12 @@ class TenantIsolationTests(unittest.TestCase):
         """Exercise the production login boundary without any real X publish or network call."""
         self.assertTrue(self.settings.dry_run)
         self.assertFalse(self.settings.posting_enabled)
+        self.assertTrue(self.settings.headless)
 
         conversation_a = self._create_conversation(self.user_a_headers, "Owner A smoke conversation")
         queue_a = self._create_queue_item(self.user_a_headers, "Owner A smoke draft.")
         run_a = self._start_dry_run(self.user_a_headers, queue_a)
-        app.state.trend_radar_services["user-a"] = TrendRadarService(
-            self.settings,
-            self.store,
-            "user-a",
-            researcher=SafeTrendResearchClient(),
-            x_client=SafeTrendXClient(),
-        )
+        self._install_safe_trend_service("user-a")
         trend_a = self.client.post("/api/v1/trend-radar/run", headers=self.user_a_headers)
         self.assertEqual(trend_a.status_code, 200)
         trend_a_id = trend_a.json()["id"]
@@ -581,6 +576,12 @@ class TenantIsolationTests(unittest.TestCase):
         logout = self.client.post("/api/v1/auth/logout", headers=self.user_a_headers)
         self.assertEqual(logout.status_code, 200)
         self.assertFalse(logout.json()["authenticated"])
+        expired_cookies = logout.headers.get_list("set-cookie")
+        for cookie_name in (AUTH_COOKIE_NAME, PASSWORD_GATE_COOKIE_NAME):
+            with self.subTest(revoked_cookie=cookie_name):
+                self.assertTrue(any(cookie.startswith(f"{cookie_name}=") and "Max-Age=0" in cookie for cookie in expired_cookies))
+        self.assertEqual(self.client.get("/api/v1/auth/session", headers=self.user_a_headers).json(), {"authenticated": False, "passwordAccepted": False, "user": None})
+        self.assertEqual(self.client.get("/api/v1/queue", headers=self.user_a_headers).status_code, 401)
 
         for path in ("/api/v1/queue", "/api/v1/runs", "/api/v1/conversations", "/api/v1/trend-radar"):
             with self.subTest(owner_b_list=path):
@@ -595,21 +596,44 @@ class TenantIsolationTests(unittest.TestCase):
 
         queue_b = self._create_queue_item(self.user_b_headers, "Owner B smoke draft.")
         conversation_b = self._create_conversation(self.user_b_headers, "Owner B smoke conversation")
+        run_b = self._start_dry_run(self.user_b_headers, queue_b)
+        self._install_safe_trend_service("user-b")
+        trend_b = self.client.post("/api/v1/trend-radar/run", headers=self.user_b_headers)
+        self.assertEqual(trend_b.status_code, 200)
+        trend_b_id = trend_b.json()["id"]
+        for path, expected_id in (
+            ("/api/v1/queue", queue_b),
+            ("/api/v1/runs", run_b),
+            ("/api/v1/conversations", conversation_b),
+            ("/api/v1/trend-radar", trend_b_id),
+        ):
+            with self.subTest(owner_b_created_data=path):
+                response = self.client.get(path, headers=self.user_b_headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["total"], 1)
+                self.assertEqual(response.json()["items"][0]["id"], expected_id)
+        for path in (
+            f"/api/v1/queue/{queue_a}",
+            f"/api/v1/runs/{run_a}",
+            f"/api/v1/conversations/{conversation_a}",
+        ):
+            with self.subTest(owner_b_after_create_foreign_id=path):
+                self.assertEqual(self.client.get(path, headers=self.user_b_headers).status_code, 404)
+
         relogin_a_headers = auth_headers(self.store, self.dashboard_auth, "user-a", "x-user-a")
-        self.assertEqual(
-            [item["id"] for item in self.client.get("/api/v1/queue", headers=relogin_a_headers).json()["items"]],
-            [queue_a],
-        )
-        self.assertEqual(
-            [item["id"] for item in self.client.get("/api/v1/conversations", headers=relogin_a_headers).json()["items"]],
-            [conversation_a],
-        )
-        self.assertEqual(
-            [item["id"] for item in self.client.get("/api/v1/trend-radar", headers=relogin_a_headers).json()["items"]],
-            [trend_a_id],
-        )
-        self.assertNotIn(queue_b, [item["id"] for item in self.client.get("/api/v1/queue", headers=relogin_a_headers).json()["items"]])
-        self.assertNotIn(conversation_b, [item["id"] for item in self.client.get("/api/v1/conversations", headers=relogin_a_headers).json()["items"]])
+        self.assertTrue(self.client.get("/api/v1/auth/session", headers=relogin_a_headers).json()["authenticated"])
+        for path, expected_id, foreign_id in (
+            ("/api/v1/queue", queue_a, queue_b),
+            ("/api/v1/runs", run_a, run_b),
+            ("/api/v1/conversations", conversation_a, conversation_b),
+            ("/api/v1/trend-radar", trend_a_id, trend_b_id),
+        ):
+            with self.subTest(owner_a_relogin_data=path):
+                response = self.client.get(path, headers=relogin_a_headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["total"], 1)
+                self.assertEqual(response.json()["items"][0]["id"], expected_id)
+                self.assertNotIn(foreign_id, [item["id"] for item in response.json()["items"]])
 
     def test_user_b_cannot_read_or_change_user_a_queue_item(self) -> None:
         resources = self._create_resources_for_both_users()
@@ -902,6 +926,15 @@ class TenantIsolationTests(unittest.TestCase):
             report_date=report.reportDate,
             created_at=report.createdAt,
             status=report.status,
+        )
+
+    def _install_safe_trend_service(self, user_id: str) -> None:
+        app.state.trend_radar_services[user_id] = TrendRadarService(
+            self.settings,
+            self.store,
+            user_id,
+            researcher=SafeTrendResearchClient(),
+            x_client=SafeTrendXClient(),
         )
 
     @staticmethod
