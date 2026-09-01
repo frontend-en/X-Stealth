@@ -70,10 +70,21 @@ class InMemoryStore:
         return self._payload_lookup("x_accounts", "xUserId", x_user_id)
 
     def upsert(self, table: str, payload: dict[str, Any], **_: Any) -> None:
+        if table == "x_accounts":
+            existing = self.tables[table].get(payload["id"])
+            if existing and existing.get("userId") != payload.get("userId"):
+                return
         self.tables[table][payload["id"]] = payload
 
-    def get(self, table: str, record_id: str) -> dict[str, Any] | None:
-        return self.tables[table].get(record_id)
+    def get(
+        self, table: str, record_id: str, *, user_id: str | None = None
+    ) -> dict[str, Any] | None:
+        item = self.tables[table].get(record_id)
+        if table == "x_accounts":
+            if not user_id or not user_id.strip():
+                raise ValueError("A non-empty user_id is required for tenant-owned state")
+            return item if item and item.get("userId") == user_id else None
+        return item
 
     def list(
         self,

@@ -189,8 +189,8 @@ class XOAuthService:
             raise XOAuthError("Reconnect the selected X account before publishing.")
         return access_token
 
-    def mark_reauthorization_required(self, account_id: str) -> None:
-        account = self.store.get("x_accounts", account_id)
+    def mark_reauthorization_required(self, user_id: str, account_id: str) -> None:
+        account = self.account_for_user(user_id, account_id)
         if account:
             account.update({"status": "reauthorization_required", "accessToken": None, "refreshToken": None, "expiresAt": None})
             self.store.upsert("x_accounts", account)
@@ -198,12 +198,12 @@ class XOAuthService:
     def _refresh_account(self, account: dict[str, Any]) -> dict[str, Any]:
         refresh_token = self._decrypt(account.get("refreshToken"))
         if not refresh_token:
-            self.mark_reauthorization_required(account["id"])
+            self.mark_reauthorization_required(account["userId"], account["id"])
             raise XOAuthError("Reconnect the selected X account before publishing.")
         try:
             token = self._token_request({"refresh_token": refresh_token, "grant_type": "refresh_token"})
         except XOAuthError:
-            self.mark_reauthorization_required(account["id"])
+            self.mark_reauthorization_required(account["userId"], account["id"])
             raise XOAuthError("X authorization expired. Reconnect the selected account.")
         account.update(self._encrypted_token_fields(token))
         account["status"] = "active"
@@ -224,7 +224,7 @@ class XOAuthService:
 
     def _save_account(self, user_id: str, profile: dict[str, str], token: dict[str, Any]) -> None:
         existing = self.store.auth_x_account_by_x_user_id(profile["id"])
-        if existing and existing.get("userId") != user_id and existing.get("status") == "active":
+        if existing and existing.get("userId") != user_id:
             raise XOAuthError("This X account is already connected to another user.")
         now = _now()
         account = {
