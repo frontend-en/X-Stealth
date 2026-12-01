@@ -1,6 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Pencil, Plus } from "lucide-react";
 import { saveProduct } from "../api/client";
+import { Badge, Button, Notice } from "./ui";
 
 const fields = [
   { key: "name", label: "Название", maxLength: 120, required: true },
@@ -90,25 +91,26 @@ export default function ProductCatalog({ products, selectedId, loadError, onRetr
     }
   }
 
-  return <details className="panel studio-products">
+  return <details className="studio-products">
     <summary>Продукты</summary>
     <div className="product-catalog-body">
-      {loadError ? <div className="state-banner error" role="alert">Список продуктов может быть неполным. <button className="ghost-button" type="button" onClick={onRetry}>Повторить</button></div> : null}
+      {loadError ? <Notice tone="warning">Список продуктов может быть неполным. <Button variant="quiet" onClick={onRetry}>Повторить</Button></Notice> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {products?.length ? <ul className="product-list">
         {products.map((product) => <li key={product.id}>
           <div><strong>{product.name}</strong><p>{product.audience || product.description}</p>
-            {selectedId === product.id ? <span className="badge info">Выбран</span> : null}
+            {selectedId === product.id ? <Badge tone="accent">Выбран</Badge> : null}
           </div>
-          <button type="button" className="row-button" disabled={Boolean(editor)} onClick={(event) => edit(product, event.currentTarget)} aria-label={`Изменить ${product.name}`}><Pencil size={16} aria-hidden="true" /> Изменить</button>
+          <Button icon={Pencil} disabled={Boolean(editor)} onClick={(event) => edit(product, event.currentTarget)}
+            aria-label={`Изменить ${product.name}`}>Изменить</Button>
         </li>)}
-      </ul> : !loadError ? <p>{products ? "В каталоге пока нет продуктов." : "Загружаю продукты…"}</p> : null}
-      {editor ? <dialog ref={editorDialog} className="product-dialog" aria-labelledby="product-editor-heading" onCancel={(event) => {
+      </ul> : !loadError ? <p className="quiet-text">{products ? "В каталоге пока нет продуктов." : "Загружаю продукты…"}</p> : null}
+      {editor ? <dialog ref={editorDialog} className="dialog product-dialog" aria-labelledby="product-editor-heading" onCancel={(event) => {
         event.preventDefault();
         if (!savingRef.current) closeEditor();
       }}>
-      <form className="agent-editor product-editor" onSubmit={submit}>
-        <h2 id="product-editor-heading">{editor.id ? `Редактирование · ${editor.name}` : "Новый продукт"}</h2>
+      <header><h2 id="product-editor-heading">{editor.id ? `Редактирование · ${editor.name}` : "Новый продукт"}</h2></header>
+      <form className="dialog-body agent-editor" id="product-editor" onSubmit={submit}>
         {fields.map(({ key, label, hint, maxLength, required, multiline, type }) => {
           const attributes = {
             name: key,
@@ -118,18 +120,20 @@ export default function ProductCatalog({ products, selectedId, loadError, onRetr
             disabled: saving,
             onChange: (event) => setEditor({ ...editor, [key]: event.target.value })
           };
-          return <label key={key}>{label}{hint ? <small id={`product-${key}-hint`}>{hint}</small> : null}
-            {multiline ? <textarea {...attributes} rows={3} aria-describedby={hint ? `product-${key}-hint` : undefined} /> : <input {...attributes} ref={key === "name" ? firstField : null} type={type || "text"} />}
-          </label>;
+          return <div className="field" key={key}>
+            <label htmlFor={`product-${key}`}>{label}</label>{hint ? <small id={`product-${key}-hint`}>{hint}</small> : null}
+            {multiline ? <textarea {...attributes} id={`product-${key}`} rows={3} aria-describedby={hint ? `product-${key}-hint` : undefined} />
+              : <input {...attributes} id={`product-${key}`} ref={key === "name" ? firstField : null} type={type || "text"} />}
+          </div>;
         })}
-        {error ? <p className="agent-error" role="alert">{error}</p> : null}
-        <div className="agent-editor-actions">
-          <button type="button" className="ghost-button" disabled={saving} onClick={closeEditor}>Отмена</button>
-          <button className="primary-button" type="submit" disabled={saving}>{saving ? "Сохраняю…" : "Сохранить продукт"}</button>
-        </div>
-      </form></dialog> : <button ref={addButton} type="button" className="ghost-button" disabled={!products && !loadError} onClick={(event) => edit({}, event.currentTarget)}>
-        <Plus size={16} aria-hidden="true" /> Добавить продукт
-      </button>}
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+      </form>
+      <footer>
+        <Button disabled={saving} onClick={closeEditor}>Отмена</Button>
+        <Button variant="primary" type="submit" form="product-editor" disabled={saving}>{saving ? "Сохраняю…" : "Сохранить продукт"}</Button>
+      </footer></dialog> : <Button ref={addButton} icon={Plus} disabled={!products && !loadError} onClick={(event) => edit({}, event.currentTarget)}>
+        Добавить продукт
+      </Button>}
     </div>
   </details>;
 }
