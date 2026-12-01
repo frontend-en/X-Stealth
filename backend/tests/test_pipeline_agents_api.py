@@ -130,6 +130,67 @@ class PipelineAgentApiTests(unittest.TestCase):
         invalid = self.client.put("/api/v1/pipeline-agents/ghostwriter", json={**payload, "name": ""}, headers=self.headers)
         self.assertEqual(invalid.status_code, 422)
 
+    def test_custom_prompt_is_saved_on_the_run(self) -> None:
+        conversation = self.orchestrator.create_conversation("Product campaign")
+        endpoint = f"/api/v1/conversations/{conversation.id}/messages"
+        content = "Draft a post about finding creators for a release."
+        custom_prompt = "Write for independent musicians.\nMention Lumix."
+        with patch.object(self.orchestrator, "_execute"):
+            response = self.client.post(
+                endpoint, json={"content": content, "customPrompt": f" {custom_prompt} "}, headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200)
+        run_id = response.json()["pipelineRunId"]
+
+        detail = self.client.get(f"/api/v1/conversations/{conversation.id}", headers=self.headers)
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["messages"][0]["content"], content)
+        self.assertEqual(detail.json()["runs"][0]["id"], run_id)
+        self.assertEqual(detail.json()["runs"][0]["customPrompt"], custom_prompt)
+
+        invalid = self.client.post(endpoint, json={"content": content, "customPrompt": "x" * 6001}, headers=self.headers)
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_product_briefs_are_account_scoped_and_snapshotted_in_session_history(self) -> None:
+        catalog = "/api/v1/products"
+        brief = {
+            "name": "Lumix", "description": "Подбор TikTok-креаторов для релиза.",
+            "audience": "Независимые музыканты", "guidance": "Пиши о конкретном релизе.",
+            "targetUrl": "https://example.com/lumix",
+        }
+        created = self.client.post(catalog, json=brief, headers=self.headers)
+        self.assertEqual(created.status_code, 201)
+        product = created.json()
+        product_endpoint = f"{catalog}/{product['id']}"
+        self.assertEqual(self.client.get(catalog, headers=self.headers).json(), [product])
+        self.assertEqual(self.client.get(product_endpoint, headers=self.headers).json(), product)
+        self.assertEqual(self.client.get(catalog, headers=self.other_headers).json(), [])
+        self.assertEqual(self.client.put(product_endpoint, json=brief, headers=self.other_headers).status_code, 404)
+
+        session = self.orchestrator.create_conversation("Product campaign")
+        endpoint = f"/api/v1/conversations/{session.id}/messages"
+        message = {"content": "Write an X post.", "productId": product["id"], "customPrompt": "Make it concise."}
+        other_session = self.other_orchestrator.create_conversation("Other account")
+        other_endpoint = f"/api/v1/conversations/{other_session.id}/messages"
+        self.assertEqual(self.client.post(other_endpoint, json=message, headers=self.other_headers).status_code, 404)
+        self.assertEqual(self.other_orchestrator.get_conversation(other_session.id).runs, [])
+
+        with patch.object(self.orchestrator, "_execute"):
+            first = self.client.post(endpoint, json=message, headers=self.headers)
+            updated = self.client.put(
+                product_endpoint, json={**brief, "guidance": "Покажи пример подборки."}, headers=self.headers,
+            )
+            second = self.client.post(endpoint, json=message, headers=self.headers)
+        self.assertEqual((first.status_code, updated.status_code, second.status_code), (200, 200, 200))
+
+        detail = self.client.get(f"/api/v1/conversations/sessions/{session.sessionNumber}", headers=self.headers)
+        self.assertEqual(detail.status_code, 200)
+        runs = {run["id"]: run for run in detail.json()["runs"]}
+        first_run = runs[first.json()["pipelineRunId"]]
+        self.assertEqual(first_run["product"], product)
+        self.assertEqual(first_run["customPrompt"], message["customPrompt"])
+        self.assertEqual(runs[second.json()["pipelineRunId"]]["product"], updated.json())
+
 
 if __name__ == "__main__":
     unittest.main()

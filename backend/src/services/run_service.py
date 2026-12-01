@@ -7,14 +7,16 @@ from datetime import timedelta
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from src.api.schemas import Artifact, RunDetail, RunRecord, RunStatus
+from loguru import logger
+
+from src.api.schemas import Artifact, QueueItem, QueueItemStatus, RunDetail, RunRecord, RunStatus
 from src.config import Settings
 from src.publishers.base import PublishArtifact, Publisher
 from src.publishers.x_publisher import XPublisher
 from src.services.funnel_service import FunnelService
 from src.services.quality_service import QualityService
 from src.services.artifact_service import ArtifactService
-from src.services.queue_service import QueueService, validate_post_text
+from src.services.queue_service import QueueService, QueueTransitionError, validate_post_text
 from src.database import PostgresStore
 from src.services.x_oauth import XOAuthService
 
@@ -39,7 +41,6 @@ class RunService:
         self.store = store
         self.quality_service = QualityService()
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._owns_publish_lock = False
         self.user_id = user_id
 
     def list_runs(self, limit: int = 50) -> list[RunRecord]:
@@ -73,6 +74,7 @@ class RunService:
             run.status = "failed"
             run.message = "Queue item was not found."
         else:
+            self.queue_service.require_transition(item, "dry-run")
             quality = self.quality_service.evaluate(item, self.queue_service.list_items(limit=200)[0])
             run.qualityScore = quality.qualityScore
             if not quality.valid:
@@ -86,12 +88,19 @@ class RunService:
                     notes=run.message,
                 )
             else:
-                updated = self.queue_service.mark_dry_run_passed(
-                    queue_item_id,
-                    run_id=run.id,
-                    quality_score=quality.qualityScore,
-                    utm_url=quality.utmUrl,
-                )
+                self._append_run(run)
+                try:
+                    updated = self.queue_service.mark_dry_run_passed(
+                        item,
+                        run_id=run.id,
+                        quality_score=quality.qualityScore,
+                        utm_url=quality.utmUrl,
+                    )
+                except QueueTransitionError as exc:
+                    run.status = "blocked"
+                    run.message = str(exc)
+                    self._append_run(run)
+                    raise
                 self._funnel_service(updated or item).log_event(
                     updated or item,
                     status="dry_run_passed",
@@ -99,17 +108,16 @@ class RunService:
                     quality_score=quality.qualityScore,
                     notes=run.message,
                 )
+                return run
         self._append_run(run)
         return run
 
-    def can_start_publish(self, queue_item_id: str | None = None) -> tuple[bool, str | None]:
+    def can_start_publish(self, queue_item_id: str | None = None, *, owns_slot: bool = False) -> tuple[bool, str | None]:
         if self.settings.dry_run or not self.settings.posting_enabled:
             return False, "Publishing is disabled by backend configuration."
         if any(not task.done() for task in self._tasks.values()):
             return False, "Another publish run is already active."
-        if self.store is not None and self.store.publish_locked():
-            return False, "Another publish run is already active."
-        if self.store is None and self._publish_lock_path.exists():
+        if not owns_slot and self.store.publish_locked():
             return False, "Another publish run is already active."
         account_id: str | None = None
         if queue_item_id is not None:
@@ -123,6 +131,8 @@ class RunService:
             if item is None:
                 return False, "Queue item was not found."
             if item.status != "approved":
+                if item.status == "publish_unknown":
+                    return False, "Check the X account and reconcile the previous attempt first."
                 return False, "Queue item must be approved before publishing."
             if not item.xAccountId:
                 return False, "Choose a connected X account before publishing."
@@ -132,7 +142,7 @@ class RunService:
                 return False, "Maximum publish attempts have been reached for this queue item."
         return True, None
 
-    def start_publish(self, queue_item_id: str) -> RunRecord:
+    def start_publish(self, queue_item_id: str, *, expected_updated_at: datetime | None = None) -> RunRecord:
         item = self.queue_service.get_item(queue_item_id)
         now = self._now()
         run = RunRecord(
@@ -151,6 +161,12 @@ class RunService:
             run.status = "failed"
             run.finishedAt = now
             run.message = "Queue item was not found."
+            self._append_run(run)
+            return run
+        if expected_updated_at is not None and item.updatedAt != expected_updated_at:
+            run.status = "blocked"
+            run.finishedAt = now
+            run.message = "The post changed after the preview. Review it again before publishing."
             self._append_run(run)
             return run
 
@@ -172,67 +188,89 @@ class RunService:
             return run
 
         run.qualityScore = item.qualityScore
-        if not self._acquire_publish_lock():
+        if not self.store.claim_publish_lock(run.id):
             run.status = "blocked"
             run.finishedAt = self._now()
             run.message = "Another publish run is already active."
             self._append_run(run)
             self._funnel_service(item).log_event(item, status="publish_blocked", run_id=run.id, notes=run.message)
             return run
-        self._append_run(run)
+        reserved = None
         try:
-            self._tasks[run.id] = asyncio.create_task(self._execute_publish(run, item))
-        except Exception:
-            self._release_publish_lock()
+            allowed, reason = self.can_start_publish(queue_item_id, owns_slot=True)
+            if not allowed:
+                raise QueueTransitionError(reason or "Publishing is not allowed.")
+            self._append_run(run)
+            reserved = self.queue_service.reserve_publish(item)
+            task = asyncio.get_running_loop().create_task(self._execute_publish(run, reserved))
+            self._tasks[run.id] = task
+        except QueueTransitionError as exc:
+            self.store.release_publish_lock(run.id)
+            run.status = "blocked"
+            run.finishedAt = self._now()
+            run.message = str(exc)
+            self._append_run(run)
+        except BaseException:
+            try:
+                if reserved is not None:
+                    self.queue_service.finish_publish(reserved, "approved")
+            finally:
+                self.store.release_publish_lock(run.id)
             raise
         return run
 
-    async def _execute_publish(self, run: RunRecord, item) -> None:
+    async def _execute_publish(self, run: RunRecord, item: QueueItem) -> None:
         running = run.model_copy(update={"status": "running", "message": "Publish run started."})
-        self._append_run(running)
-        self._funnel_service(item).log_event(item, status="publish_started", run_id=run.id)
+        dispatched = False
         try:
+            self._append_run(running)
+            self._funnel_service(item).log_event(item, status="publish_started", run_id=run.id)
+            if not self.store.renew_publish_lock(run.id):
+                raise RuntimeError("Publish lease expired before sending.")
+            dispatched = True
             try:
-                result = await self.publisher.publish_once(item.text, user_id=item.userId, x_account_id=item.xAccountId)
-                artifacts = self._register_publish_artifacts(
-                    result.artifacts,
-                    item.userId or self.user_id,
+                async with asyncio.timeout(90):
+                    result = await self.publisher.publish_once(item.text, user_id=item.userId, x_account_id=item.xAccountId)
+            except (Exception, asyncio.CancelledError) as exc:
+                self._finish_attempt(
+                    running, item, "unknown", "publish_unknown",
+                    str(exc) or "X did not confirm the post. Check the account before retrying.",
                 )
-                if not result.success:
-                    raise RuntimeError(result.message or "Publish run failed.")
-            except Exception as exc:
-                artifacts = self._latest_artifacts(item.userId or self.user_id)
-                failed = running.model_copy(
-                    update={
-                        "status": "failed",
-                        "finishedAt": self._now(),
-                        "message": str(exc),
-                        "artifacts": artifacts,
-                    }
-                )
-                self._append_run(failed)
-                self._funnel_service(item).log_event(item, status="publish_failed", run_id=run.id, notes=str(exc))
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 return
 
-            posted_item = self.queue_service.mark_posted(item.id) or item
-            completed = running.model_copy(
-                update={
-                    "status": "completed",
-                    "finishedAt": self._now(),
-                    "message": result.message or "Publish run completed.",
-                    "artifacts": artifacts,
-                }
+            self._finish_attempt(
+                running, item,
+                "completed" if result.success else "failed",
+                "posted" if result.success else "approved",
+                result.message or ("Publish run completed." if result.success else "Publish run failed."),
+                result.artifacts,
             )
-            self._append_run(completed)
-            self._funnel_service(posted_item).log_event(posted_item, status="posted", run_id=run.id)
+        except Exception as exc:
+            if not dispatched:
+                self._finish_attempt(running, item, "failed", "approved", str(exc))
+            else:
+                logger.bind(run_id=run.id).exception("Could not persist publish outcome")
         finally:
-            self._release_publish_lock()
+            self.store.release_publish_lock(run.id)
 
-    def _latest_artifacts(self, user_id: str | None) -> list[Artifact]:
-        service = self.artifact_service
-        if service is None or service.user_id != user_id:
-            service = ArtifactService(self.settings, self.store, user_id)
-        return service.list_artifacts(limit=5)
+    def _finish_attempt(
+        self, run: RunRecord, item: QueueItem, status: RunStatus, queue_status: QueueItemStatus,
+        message: str, outputs: tuple[PublishArtifact, ...] = (),
+    ) -> None:
+        updated = self.queue_service.finish_publish(item, queue_status)
+        try:
+            artifacts = self._register_publish_artifacts(outputs, item.userId or self.user_id)
+        except Exception:
+            logger.bind(run_id=run.id).exception("Could not register publish artifacts")
+            artifacts = []
+        finished = run.model_copy(update={
+            "status": status, "finishedAt": self._now(), "message": message, "artifacts": artifacts,
+        })
+        self._append_run(finished)
+        event = "posted" if status == "completed" else f"publish_{status}"
+        self._funnel_service(updated).log_event(updated, status=event, run_id=run.id, notes=message)
 
     def _register_publish_artifacts(
         self,
@@ -278,7 +316,7 @@ class RunService:
             run.startedAt
             for run in self._read_runs()
             if run.mode == "publish"
-            and run.status in {"running", "completed", "failed"}
+            and run.status in {"running", "completed", "failed", "unknown"}
             and run.startedAt is not None
             and (x_account_id is None or run.xAccountId == x_account_id)
         ]
@@ -290,18 +328,6 @@ class RunService:
         return sum(
             run.queueItemId == queue_item_id
             and run.mode == "publish"
-            and run.status in {"running", "completed", "failed"}
+            and run.status in {"running", "completed", "failed", "unknown"}
             for run in self._read_runs()
         )
-
-    def _acquire_publish_lock(self) -> bool:
-        """Atomically reserve PostgreSQL for one publish attempt."""
-        claimed = self.store.claim_publish_lock()
-        self._owns_publish_lock = claimed
-        return claimed
-
-    def _release_publish_lock(self) -> None:
-        if not self._owns_publish_lock:
-            return
-        self.store.release_publish_lock()
-        self._owns_publish_lock = False

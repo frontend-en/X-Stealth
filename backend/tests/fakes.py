@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+from threading import Lock
 from typing import Any
 
 
@@ -17,6 +18,7 @@ TENANT_TABLES = frozenset(
         "chat_messages",
         "pipeline_runs",
         "pipeline_agent_configs",
+        "products",
         "trend_reports",
         "artifact_records",
         "x_accounts",
@@ -31,6 +33,9 @@ class InMemoryStore:
         self.tables: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         self.conversation_session_counters: dict[str, int] = defaultdict(int)
         self.locked = False
+        self.publish_owner: str | None = None
+        self.write_lock = Lock()
+        self.studio_draft_keys: dict[tuple[str, str], str] = {}
 
     def ensure_schema(self) -> None:
         return None
@@ -44,6 +49,41 @@ class InMemoryStore:
         if existing and existing.get("userId") != payload.get("userId"):
             raise RuntimeError("Tenant owner conflict prevented queue item write")
         self.tables["queue_items"][payload["id"]] = payload
+
+    def insert_queue_item(self, payload: dict[str, Any]) -> bool:
+        self._require_user_id(payload.get("userId"))
+        with self.write_lock:
+            if payload["id"] in self.tables["queue_items"]:
+                return False
+            self.tables["queue_items"][payload["id"]] = payload
+            return True
+
+    def replace_queue_item(self, payload: dict[str, Any], previous: dict[str, Any]) -> bool:
+        with self.write_lock:
+            current = self.queue_item(payload["id"], user_id=payload["userId"])
+            if current is None or any(current.get(field) != previous.get(field) for field in ("status", "updatedAt")):
+                return False
+            self.tables["queue_items"][payload["id"]] = payload
+            return True
+
+    def claim_studio_draft(self, payload: dict[str, Any]) -> dict[str, Any]:
+        owner = self._require_user_id(payload.get("userId"))
+        key = owner, payload["id"]
+        with self.write_lock:
+            items = self.tables["queue_items"]
+            known_id = self.studio_draft_keys.get(key)
+            if known_id:
+                return items[known_id]
+            legacy = next((item for item in items.values() if item.get("userId") == owner
+                           and payload["source"].startswith("ai_studio:")
+                           and item.get("source") == payload["source"] and item.get("text") == payload["text"]
+                           and item["id"] not in self.studio_draft_keys.values()), None)
+            if legacy is not None:
+                self.studio_draft_keys[key] = legacy["id"]
+                return legacy
+            items[payload["id"]] = payload
+            self.studio_draft_keys[key] = payload["id"]
+            return payload
 
     def queue_items(self, limit: int, offset: int = 0, user_id: str | None = None) -> tuple[list[dict[str, Any]], int]:
         owner = self._require_user_id(user_id)
@@ -86,6 +126,29 @@ class InMemoryStore:
             for item in self.tables["users"].values()
             if str(item.get("id") or "").strip()
         )
+
+    def insert_trend_report(self, payload: dict[str, Any]) -> bool:
+        with self.write_lock:
+            if payload["id"] in self.tables["trend_reports"]:
+                return False
+            self.upsert("trend_reports", payload)
+            return True
+
+    def finish_trend_report(self, payload: dict[str, Any]) -> bool:
+        with self.write_lock:
+            report = self.get("trend_reports", payload["id"], user_id=payload["userId"])
+            if not report or report["status"] != "running":
+                return False
+            self.upsert("trend_reports", payload)
+            return True
+
+    def latest_trend_result(self, *, user_id: str, report_date: str | None = None) -> dict[str, Any] | None:
+        rows = self.list("trend_reports", user_id=user_id, order_by="created_at DESC, id DESC")
+        completed = next((row for row in rows if row["status"] == "completed"
+                          and (report_date is None or row["reportDate"] == report_date)), None)
+        if completed or report_date is not None:
+            return completed
+        return next((row for row in rows if row["status"] == "insufficient_data"), None)
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         self._require_user_id(payload.get("userId"))
@@ -180,14 +243,22 @@ class InMemoryStore:
         self.conversation_session_counters[counter_key] += 1
         return self.conversation_session_counters[counter_key]
 
-    def claim_publish_lock(self) -> bool:
-        if self.locked:
-            return False
-        self.locked = True
-        return True
+    def claim_publish_lock(self, owner: str) -> bool:
+        with self.write_lock:
+            if self.locked:
+                return False
+            self.locked = True
+            self.publish_owner = owner
+            return True
 
-    def release_publish_lock(self) -> None:
-        self.locked = False
+    def release_publish_lock(self, owner: str) -> None:
+        with self.write_lock:
+            if self.publish_owner == owner:
+                self.locked = False
+                self.publish_owner = None
+
+    def renew_publish_lock(self, owner: str) -> bool:
+        return self.locked and self.publish_owner == owner
 
     def publish_locked(self) -> bool:
         return self.locked

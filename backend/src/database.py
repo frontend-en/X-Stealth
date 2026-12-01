@@ -6,7 +6,7 @@ and the ownership index for downloadable artifacts live in PostgreSQL.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 import psycopg
@@ -24,6 +24,7 @@ TENANT_STATE_TABLES = frozenset(
         "chat_messages",
         "pipeline_runs",
         "pipeline_agent_configs",
+        "products",
         "trend_reports",
         "artifact_records",
         "x_accounts",
@@ -33,6 +34,7 @@ SYSTEM_STATE_TABLES = frozenset(
     {"users", "auth_sessions", "oauth_transactions"}
 )
 STATE_TABLES = TENANT_STATE_TABLES | SYSTEM_STATE_TABLES
+PUBLISH_LEASE = timedelta(minutes=5)
 
 
 class PostgresStore:
@@ -180,6 +182,12 @@ class PostgresStore:
             );
             CREATE INDEX IF NOT EXISTS pipeline_agent_configs_updated_idx
                 ON pipeline_agent_configs (updated_at DESC);
+            CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS trend_reports (
                 id TEXT PRIMARY KEY,
                 user_id TEXT,
@@ -212,7 +220,13 @@ class PostgresStore:
         cursor.execute(
             "ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS x_account_id TEXT"
         )
+        cursor.execute("ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS studio_draft_key TEXT")
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS queue_items_studio_draft_idx "
+            "ON queue_items (user_id, studio_draft_key) WHERE studio_draft_key IS NOT NULL"
+        )
         cursor.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS x_account_id TEXT")
+        cursor.execute("ALTER TABLE publish_locks ADD COLUMN IF NOT EXISTS owner TEXT")
         cursor.execute(
             """
             INSERT INTO schema_migrations (version)
@@ -300,7 +314,7 @@ class PostgresStore:
         )
         cursor.execute("DROP INDEX IF EXISTS trend_reports_user_date_idx")
         cursor.execute(
-            "CREATE UNIQUE INDEX trend_reports_user_date_idx "
+            "CREATE INDEX IF NOT EXISTS trend_reports_history_idx "
             "ON trend_reports (user_id, report_date)"
         )
         cursor.execute(
@@ -315,10 +329,36 @@ class PostgresStore:
         )
         cursor.execute(
             """
+            WITH migration AS (
+                INSERT INTO schema_migrations (version) VALUES ('008_hold_unconfirmed_publications')
+                ON CONFLICT DO NOTHING RETURNING version
+            )
+            UPDATE queue_items AS item SET status = 'publish_unknown', updated_at = NOW(),
+                payload = jsonb_set(
+                    jsonb_set(item.payload, '{status}', to_jsonb('publish_unknown'::text)),
+                    '{updatedAt}', to_jsonb(NOW())
+                )
+            WHERE item.status = 'approved' AND EXISTS (SELECT 1 FROM migration)
+                AND EXISTS (
+                    SELECT 1 FROM runs AS run
+                    WHERE run.queue_item_id = item.id AND run.user_id = item.user_id
+                        AND run.mode = 'publish'
+                        AND (item.updated_at IS NULL OR run.started_at >= item.updated_at)
+                        AND (
+                            (run.status = 'failed' AND run.payload->>'message' LIKE 'X did not confirm%%')
+                            OR (run.status = 'running' AND run.started_at <= NOW() - %s)
+                        )
+                )
+            """,
+            (PUBLISH_LEASE,),
+        )
+        cursor.execute(
+            """
             INSERT INTO schema_migrations (version)
             VALUES ('004_tenant_ownership'),
                    ('005_tenant_ownership_hardening'),
-                   ('006_pipeline_agent_config_ids')
+                   ('006_pipeline_agent_config_ids'),
+                   ('007_product_catalog')
             ON CONFLICT DO NOTHING
             """
         )
@@ -417,6 +457,80 @@ class PostgresStore:
             )
             self._require_tenant_write(cursor, "queue_items", payload["id"])
 
+    def insert_queue_item(self, payload: dict[str, Any]) -> bool:
+        user_id = self._require_user_id(payload.get("userId"))
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO queue_items (id, payload, created_at, updated_at, status, scheduled_for, user_id, x_account_id)
+                VALUES (%(id)s, %(payload)s, %(created)s, %(updated)s, %(status)s, %(scheduled)s, %(user_id)s, %(x_account_id)s)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                self._queue_params(payload, user_id),
+            )
+            return cursor.rowcount == 1
+
+    def claim_studio_draft(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return the original draft, adopting a matching legacy row when possible."""
+        user_id = self._require_user_id(payload.get("userId"))
+        self.ensure_schema()
+        values = self._queue_params(payload, user_id)
+        values.update(source=payload["source"], text=payload["text"])
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (payload["id"],))
+            cursor.execute(
+                "SELECT payload FROM queue_items WHERE user_id = %(user_id)s AND studio_draft_key = %(id)s",
+                values,
+            )
+            existing = cursor.fetchone()
+            if existing:
+                return existing["payload"]
+            if payload["source"].startswith("ai_studio:"):
+                cursor.execute(
+                    """
+                    UPDATE queue_items SET studio_draft_key = %(id)s
+                    WHERE id = (
+                        SELECT id FROM queue_items WHERE user_id = %(user_id)s AND studio_draft_key IS NULL
+                            AND payload->>'source' = %(source)s AND payload->>'text' = %(text)s
+                        ORDER BY created_at, id LIMIT 1 FOR UPDATE
+                    ) RETURNING payload
+                    """,
+                    values,
+                )
+                legacy = cursor.fetchone()
+                if legacy:
+                    return legacy["payload"]
+            cursor.execute(
+                """
+                INSERT INTO queue_items (
+                    id, payload, created_at, updated_at, status, scheduled_for, user_id, x_account_id, studio_draft_key
+                )
+                VALUES (%(id)s, %(payload)s, %(created)s, %(updated)s, %(status)s, %(scheduled)s,
+                    %(user_id)s, %(x_account_id)s, %(id)s)
+                """,
+                values,
+            )
+            return payload
+
+    def replace_queue_item(self, payload: dict[str, Any], previous: dict[str, Any]) -> bool:
+        user_id = self._require_user_id(payload.get("userId"))
+        self.ensure_schema()
+        params = self._queue_params(payload, user_id)
+        params.update(previous_status=previous["status"], previous_updated=previous["updatedAt"])
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE queue_items SET payload = %(payload)s, updated_at = %(updated)s, status = %(status)s,
+                    scheduled_for = %(scheduled)s, x_account_id = %(x_account_id)s
+                WHERE id = %(id)s AND user_id = %(user_id)s
+                    AND status = %(previous_status)s
+                    AND updated_at IS NOT DISTINCT FROM %(previous_updated)s::timestamptz
+                """,
+                params,
+            )
+            return cursor.rowcount == 1
+
     def queue_items(
         self, limit: int, offset: int = 0, *, user_id: str
     ) -> tuple[list[dict[str, Any]], int]:
@@ -467,6 +581,46 @@ class PostgresStore:
                 "SELECT id FROM users WHERE btrim(id) <> '' ORDER BY id"
             )
             return [str(row["id"]) for row in cursor.fetchall()]
+
+    def insert_trend_report(self, payload: dict[str, Any]) -> bool:
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO trend_reports (id, user_id, payload, report_date, created_at, status)
+                VALUES (%s, %s, %s, %s, %s, 'running') ON CONFLICT (id) DO NOTHING
+                """,
+                (payload["id"], self._require_user_id(payload["userId"]), Jsonb(payload),
+                 payload["reportDate"], payload["createdAt"]),
+            )
+            return cursor.rowcount == 1
+
+    def finish_trend_report(self, payload: dict[str, Any]) -> bool:
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE trend_reports SET payload = %s, status = %s
+                WHERE id = %s AND user_id = %s AND status = 'running'
+                """,
+                (Jsonb(payload), payload["status"], payload["id"], self._require_user_id(payload["userId"])),
+            )
+            return cursor.rowcount == 1
+
+    def latest_trend_result(self, *, user_id: str, report_date: str | None = None) -> dict[str, Any] | None:
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT payload FROM trend_reports WHERE user_id = %s
+                    AND status = ANY(%s) AND (%s::date IS NULL OR report_date = %s::date)
+                ORDER BY (status = 'completed') DESC, created_at DESC, id DESC LIMIT 1
+                """,
+                (self._require_user_id(user_id),
+                 ["completed"] if report_date else ["completed", "insufficient_data"], report_date, report_date),
+            )
+            row = cursor.fetchone()
+            return row["payload"] if row else None
 
     def upsert_run(self, payload: dict[str, Any]) -> None:
         user_id = self._require_user_id(payload.get("userId"))
@@ -545,24 +699,48 @@ class PostgresStore:
         """Internal OAuth callback-only cross-tenant account lookup."""
         return self._auth_payload_lookup("x_accounts", "xUserId", x_user_id)
 
-    def claim_publish_lock(self) -> bool:
+    def claim_publish_lock(self, owner: str) -> bool:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "INSERT INTO publish_locks (name) VALUES ('publisher') ON CONFLICT DO NOTHING RETURNING name"
+                """
+                INSERT INTO publish_locks (name, owner) VALUES ('publisher', %s)
+                ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, acquired_at = NOW()
+                WHERE publish_locks.acquired_at <= NOW() - %s
+                RETURNING name
+                """,
+                (owner, PUBLISH_LEASE),
             )
             return cursor.fetchone() is not None
 
-    def release_publish_lock(self) -> None:
+    def release_publish_lock(self, owner: str) -> None:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
-            cursor.execute("DELETE FROM publish_locks WHERE name = 'publisher'")
+            cursor.execute("DELETE FROM publish_locks WHERE name = 'publisher' AND owner = %s", (owner,))
+
+    def renew_publish_lock(self, owner: str) -> bool:
+        self.ensure_schema()
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE publish_locks SET acquired_at = NOW()
+                WHERE name = 'publisher' AND owner = %s AND acquired_at > NOW() - %s
+                """,
+                (owner, PUBLISH_LEASE),
+            )
+            return cursor.rowcount == 1
 
     def publish_locked(self) -> bool:
         self.ensure_schema()
         with self._connect() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "SELECT EXISTS (SELECT 1 FROM publish_locks WHERE name = 'publisher') AS locked"
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM publish_locks
+                    WHERE name = 'publisher' AND acquired_at > NOW() - %s
+                ) AS locked
+                """,
+                (PUBLISH_LEASE,),
             )
             return bool(cursor.fetchone()["locked"])
 

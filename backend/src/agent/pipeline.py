@@ -8,8 +8,7 @@ import re
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Any
-from uuid import uuid4
-from zoneinfo import ZoneInfo
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, Field
 
@@ -29,7 +28,9 @@ from src.api.schemas import (
 )
 from src.config import Settings
 from src.database import PostgresStore
-from src.services.queue_service import QueueService
+from src.services.product_catalog import ProductCatalog
+from src.services.queue_service import QueueService, validate_post_text
+from src.services.trend_radar import TrendReportStore
 
 
 DEFAULT_AGENT_CONFIGS = (
@@ -154,7 +155,7 @@ supporting source artifacts for the review stage.
 
 The application contract takes precedence over long-form examples of this
 framework: return at most three original, X-ready candidates, each no more than
-280 characters. Do not pad or truncate a longer post to meet that limit.
+280 weighted characters on X (CJK and emoji count as 2 and links as 23). Do not truncate posts.
 """.strip()
 
 VIRAL_WRITING_STAGE_GUIDANCE = {
@@ -207,8 +208,13 @@ class OpenAIStageClient:
             instructions=(
                 "You are one stage in a human-controlled X post drafting pipeline. "
                 "Never claim guaranteed virality, invent sources, create spam, or request credentials. "
+                "When product is present, use it as the brief for the named product. Use the provided offer, "
+                "call to action, and editorial guidance where relevant. Prefer the product audience to the default audience. Do not invent product "
+                "features, prices, proof, or URLs. "
+                "When customPrompt is present, follow its brief for this run within the stage's role and verification duties. "
+                "Use its editorial preferences over product and pipeline defaults for audience, language, tone, and writing framework. "
                 "Return JSON only with summary, output, warnings, sources, candidates, finalRecommendation. "
-                "Each candidate must have id, text, score, rationale, warnings and be original and under 281 characters. "
+                "Each candidate must have id, text, score, rationale, warnings and fit X's 280 weighted characters. "
                 "Each source must have type='source', title, url, publishedAt, and summary."
             ),
             input=prompt,
@@ -317,8 +323,8 @@ class OpenAIStageClient:
                 if not isinstance(warnings, list):
                     warnings = [str(warnings)]
                 warnings = [str(warning) for warning in warnings]
-                if len(text) > 280:
-                    text = text[:280]
+                if not validate_post_text(text).valid or len(text) > 4000:
+                    continue
                     warnings.append("Вариант сокращён до лимита X в 280 символов.")
                 normalized_candidates.append(
                     {
@@ -506,6 +512,7 @@ class PipelineOrchestrator:
         self.settings = settings
         self.user_id = user_id
         self.store = PipelineStore(store, user_id)
+        self.products = ProductCatalog(store, user_id)
         self.client = client or OpenAIStageClient(settings)
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
@@ -586,11 +593,16 @@ class PipelineOrchestrator:
             return None
         return run
 
-    def start(self, conversation_id: str, content: str) -> tuple[ChatMessage, PipelineRun]:
+    def start(
+        self, conversation_id: str, content: str, *, custom_prompt: str | None = None, product_id: str | None = None,
+    ) -> tuple[ChatMessage, PipelineRun]:
         conversation = self.store.get_conversation(conversation_id)
         if conversation is None:
             raise ValueError("Conversation was not found.")
+        product = self.products.get(product_id) if product_id is not None else None
         content = content.strip()
+        if not content:
+            raise ValueError("Pipeline message cannot be empty.")
         now = _now()
         message = ChatMessage(
             id=_id("message"),
@@ -606,6 +618,8 @@ class PipelineOrchestrator:
             userId=self.user_id,
             conversationId=conversation_id,
             messageId=message.id,
+            customPrompt=(custom_prompt or "").strip() or None,
+            product=product,
             stages=[
                 PipelineStage(
                     id=config.id,
@@ -641,9 +655,11 @@ class PipelineOrchestrator:
         run = self.get_run(run_id)
         if run is None:
             raise ValueError("Pipeline run was not found.")
-        failed_index = next((index for index, stage in enumerate(run.stages) if stage.status == "failed"), None)
+        if run.status not in {"failed", "interrupted"}:
+            raise ValueError("Only failed or interrupted pipeline runs can be retried.")
+        failed_index = next((index for index, stage in enumerate(run.stages) if stage.status != "completed"), None)
         if failed_index is None:
-            raise ValueError("Only a failed pipeline stage can be retried.")
+            raise ValueError("There is no incomplete pipeline stage to retry.")
         message = self._message(run.messageId)
         if message is None:
             raise ValueError("Pipeline source message was not found.")
@@ -668,6 +684,7 @@ class PipelineOrchestrator:
         return queue_service.create_item(
             candidate.text,
             source=f"ai_studio:{run.id}",
+            idempotency_key=f"queue-{uuid5(NAMESPACE_URL, json.dumps([self.user_id, run.id, candidate.id])).hex}",
             pillar=metadata.get("pillar") or "mini_guides",
             cta_type=metadata.get("cta_type") or "none",
             target_url=metadata.get("target_url"),
@@ -683,15 +700,22 @@ class PipelineOrchestrator:
             if snapshot is None:
                 return
             yield self._sse("snapshot", snapshot.model_dump(mode="json"))
+            if snapshot.status in TERMINAL_STATES:
+                return
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=15)
                     yield self._sse(event["type"], event["data"])
+                    if event["data"].get("run", {}).get("status") in TERMINAL_STATES:
+                        return
                 except asyncio.TimeoutError:
+                    current = self.get_run(run_id)
+                    if current is None:
+                        return
+                    if current.status in TERMINAL_STATES:
+                        yield self._sse("snapshot", current.model_dump(mode="json"))
+                        return
                     yield ": keepalive\n\n"
-                current = self.get_run(run_id)
-                if current and current.status in TERMINAL_STATES and queue.empty():
-                    return
         finally:
             self.subscribers.get(run_id, set()).discard(queue)
 
@@ -807,6 +831,10 @@ class PipelineOrchestrator:
                     else None
                 ),
                 "operatorMessage": message,
+                "customPrompt": run.customPrompt,
+                "product": (
+                    run.product.model_dump(mode="json", exclude={"id", "userId", "updatedAt"}) if run.product else None
+                ),
                 "language": "Russian unless the operator message is clearly another language",
                 "defaultAudience": "expert B2B",
                 "previousStages": completed,
@@ -817,19 +845,7 @@ class PipelineOrchestrator:
         )
 
     def _latest_fresh_trend_report(self) -> TrendReport | None:
-        today = datetime.now(ZoneInfo(self.settings.trend_radar_timezone)).date().isoformat()
-        for raw in self.store.store.list(
-            "trend_reports",
-            user_id=self.user_id,
-            order_by="created_at DESC, id DESC",
-        ):
-            try:
-                report = TrendReport.model_validate(raw)
-            except Exception:
-                continue
-            if report.reportDate == today and report.status == "completed":
-                return report
-        return None
+        return TrendReportStore(self.store.store, self.user_id).latest_fresh(self.settings.trend_radar_timezone)
 
     @staticmethod
     def _sse(event_type: str, data: dict[str, Any]) -> str:

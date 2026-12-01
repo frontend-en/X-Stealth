@@ -13,6 +13,15 @@ export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = handler;
 }
 
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function request(path, options = {}) {
   const headers = {
     ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -30,12 +39,13 @@ async function request(path, options = {}) {
 
   if (!response.ok) {
     const apiError = payload?.detail?.error || payload?.error;
-    const message = apiError?.message || response.statusText || "Запрос не выполнен";
+    const fieldError = Array.isArray(payload?.detail) ? payload.detail[0]?.msg : "";
+    const message = apiError?.message || fieldError || response.statusText || "Запрос не выполнен";
     if (["AUTH_REQUIRED", "PASSWORD_AUTH_REQUIRED", "SESSION_EXPIRED"].includes(apiError?.code)) {
       unauthorizedHandler?.();
       throw new AuthenticationError(message, apiError.code);
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, apiError?.code);
   }
 
   return payload;
@@ -99,10 +109,17 @@ export function startDryRun(queueItemId) {
   });
 }
 
-export function startPublish(queueItemId, confirm = false) {
+export function startPublish(queueItemId, confirm = false, expectedUpdatedAt) {
   return request("/api/v1/runs/publish", {
     method: "POST",
-    body: JSON.stringify({ queueItemId, confirm })
+    body: JSON.stringify({ queueItemId, confirm, expectedUpdatedAt })
+  });
+}
+
+export function reconcilePublish(queueItemId, outcome) {
+  return request(`/api/v1/queue/${queueItemId}/reconcile-publish`, {
+    method: "POST",
+    body: JSON.stringify({ outcome })
   });
 }
 
@@ -188,10 +205,19 @@ export function deleteConversation(conversationId) {
   return request(`/api/v1/conversations/${conversationId}`, { method: "DELETE" });
 }
 
-export function sendChatMessage(conversationId, content) {
+export function getProducts() {
+  return request("/api/v1/products");
+}
+
+export function saveProduct(product, productId) {
+  const endpoint = productId ? `/api/v1/products/${encodeURIComponent(productId)}` : "/api/v1/products";
+  return request(endpoint, { method: productId ? "PUT" : "POST", body: JSON.stringify(product) });
+}
+
+export function sendChatMessage(conversationId, content, customPrompt, productId) {
   return request(`/api/v1/conversations/${conversationId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ content })
+    body: JSON.stringify({ content, customPrompt: customPrompt || undefined, productId: productId || undefined })
   });
 }
 

@@ -379,7 +379,7 @@ class PostgresTenantRepositoryTests(unittest.TestCase):
             applied_sql,
         )
         self.assertIn(
-            "trend_reports_user_date_idx ON trend_reports (user_id, report_date)",
+            "trend_reports_history_idx ON trend_reports (user_id, report_date)",
             applied_sql,
         )
         for table in (

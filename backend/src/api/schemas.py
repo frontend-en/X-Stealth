@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
 
 
 QueueItemStatus = Literal[
@@ -19,13 +20,40 @@ QueueItemStatus = Literal[
     "rejected",
     "failed",
     "dry_run_completed",
+    "publishing",
+    "publish_unknown",
 ]
 QueueItemRisk = Literal["low", "medium", "high"]
 PostPillar = Literal["cases", "errors", "breakdowns", "mini_guides", "personal_experience"]
 CtaType = Literal["checklist", "audit", "consultation", "template", "case_study", "newsletter", "none"]
 RunMode = Literal["dry_run", "publish"]
-RunStatus = Literal["queued", "running", "completed", "failed", "cancelled", "blocked"]
+RunStatus = Literal["queued", "running", "completed", "failed", "cancelled", "blocked", "unknown"]
 ArtifactType = Literal["log", "screenshot", "trace"]
+
+
+def valid_target_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        return bool(parsed.scheme in {"http", "https"} and parsed.hostname
+                    and not any(character.isspace() for character in value)
+                    and (parsed.port is None or 0 < parsed.port <= 65535))
+    except ValueError:
+        return False
+
+
+class TargetUrlRequest(BaseModel):
+    targetUrl: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("targetUrl")
+    @classmethod
+    def validate_target_url(cls, value: str | None) -> str | None:
+        if value is not None and not valid_target_url(value):
+            raise ValueError("Target URL must be an absolute http(s) URL.")
+        return value
+
+
+class ReconcilePublishRequest(BaseModel):
+    outcome: Literal["posted", "not_posted"]
 
 
 class HealthResponse(BaseModel):
@@ -128,11 +156,10 @@ class ValidatePostRequest(BaseModel):
     text: str = Field(default="", max_length=2000)
 
 
-class CreateQueueItemRequest(BaseModel):
+class CreateQueueItemRequest(TargetUrlRequest):
     text: str = Field(default="", max_length=2000)
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None
-    targetUrl: str | None = Field(default=None, max_length=2000)
     utmCampaign: str | None = Field(default=None, max_length=200)
     utmContent: str | None = Field(default=None, max_length=200)
     notes: str = Field(default="", max_length=2000)
@@ -145,11 +172,10 @@ class CreateQueueItemResponse(BaseModel):
     status: QueueItemStatus
 
 
-class UpdateQueueItemRequest(BaseModel):
+class UpdateQueueItemRequest(TargetUrlRequest):
     text: str | None = Field(default=None, max_length=2000)
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None
-    targetUrl: str | None = Field(default=None, max_length=2000)
     utmCampaign: str | None = Field(default=None, max_length=200)
     utmContent: str | None = Field(default=None, max_length=200)
     notes: str | None = Field(default=None, max_length=2000)
@@ -205,6 +231,7 @@ class StartRunRequest(BaseModel):
 
 class StartPublishRequest(StartRunRequest):
     confirm: bool = False
+    expectedUpdatedAt: datetime | None = None
 
 
 class StartRunResponse(BaseModel):
@@ -221,11 +248,10 @@ class AgentCapabilities(BaseModel):
     requiresHumanApprovalForPublish: bool
 
 
-class AgentProposalRequest(BaseModel):
+class AgentProposalRequest(TargetUrlRequest):
     text: str = Field(default="", max_length=2000)
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None
-    targetUrl: str | None = Field(default=None, max_length=2000)
     utmCampaign: str | None = Field(default=None, max_length=200)
     utmContent: str | None = Field(default=None, max_length=200)
     sourcePrompt: str | None = Field(default=None, max_length=2000)
@@ -238,11 +264,10 @@ class DraftProposal(BaseModel):
     recommendedAction: Literal["create_draft", "revise", "block"]
 
 
-class CreateAgentDraftRequest(BaseModel):
+class CreateAgentDraftRequest(TargetUrlRequest):
     text: str = Field(default="", max_length=2000)
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None
-    targetUrl: str | None = Field(default=None, max_length=2000)
     utmCampaign: str | None = Field(default=None, max_length=200)
     utmContent: str | None = Field(default=None, max_length=200)
     sourcePrompt: str | None = Field(default=None, max_length=2000)
@@ -323,6 +348,7 @@ class TrendXSignal(BaseModel):
     postsCount: int = Field(default=0, ge=0)
     engagement: int = Field(default=0, ge=0)
     query: str = ""
+    availability: Literal["available", "unavailable"] | None = None
 
 
 class TrendOpportunity(BaseModel):
@@ -343,6 +369,8 @@ class TrendReport(BaseModel):
     reportDate: str
     status: TrendReportStatus = "running"
     focusQuery: str = ""
+    windowHours: int | None = None
+    providerCounts: dict[str, int | None] = Field(default_factory=dict)
     topic: str = ""
     summary: str = ""
     whyItRose: list[str] = Field(default_factory=list)
@@ -366,7 +394,7 @@ class TrendReportListResponse(BaseModel):
 
 class PostCandidate(BaseModel):
     id: str
-    text: str = Field(max_length=280)
+    text: str = Field(max_length=4000)
     score: int = Field(ge=0, le=100)
     rationale: str = ""
     warnings: list[str] = Field(default_factory=list)
@@ -434,11 +462,31 @@ class PipelineStage(BaseModel):
     error: str | None = None
 
 
+class ProductBrief(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=2000)
+    audience: str = Field(default="", max_length=1000)
+    offer: str = Field(default="", max_length=1000)
+    cta: str = Field(default="", max_length=300)
+    targetUrl: HttpUrl | None = None
+    guidance: str = Field(default="", max_length=2000)
+
+
+class CatalogProduct(ProductBrief):
+    id: str
+    userId: str
+    updatedAt: datetime
+
+
 class PipelineRun(BaseModel):
     id: str
     userId: str
     conversationId: str
     messageId: str
+    customPrompt: str | None = None
+    product: CatalogProduct | None = None
     status: PipelineRunStatus = "queued"
     progress: int = Field(default=0, ge=0, le=100)
     stages: list[PipelineStage]
@@ -479,7 +527,9 @@ class CreateConversationResponse(BaseModel):
 class CreateChatMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    content: str = Field(min_length=1, max_length=4000)
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    customPrompt: str | None = Field(default=None, max_length=6000)
+    productId: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class StartPipelineResponse(BaseModel):
@@ -487,13 +537,12 @@ class StartPipelineResponse(BaseModel):
     pipelineRunId: str
 
 
-class CreatePipelineDraftRequest(BaseModel):
+class CreatePipelineDraftRequest(TargetUrlRequest):
     model_config = ConfigDict(extra="forbid")
 
     candidateId: str
     pillar: PostPillar | None = None
     ctaType: CtaType | None = None
-    targetUrl: str | None = Field(default=None, max_length=2000)
     utmCampaign: str | None = Field(default=None, max_length=200)
     utmContent: str | None = Field(default=None, max_length=200)
 

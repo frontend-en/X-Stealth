@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Bar,
@@ -22,7 +22,6 @@ import {
   FileText,
   Gauge,
   LogOut,
-  LoaderCircle,
   Play,
   RefreshCw,
   RadioTower,
@@ -30,8 +29,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
-  TerminalSquare,
-  XCircle
+  TerminalSquare
 } from "lucide-react";
 import {
   approveQueueItem,
@@ -43,6 +41,7 @@ import {
   loginWithPassword,
   logout,
   rejectQueueItem,
+  reconcilePublish,
   skipQueueItem,
   startDryRun,
   startPublish,
@@ -70,10 +69,13 @@ const statusLabels = {
 };
 
 Object.assign(statusLabels, {
-  dry_run_passed: "Dry-run passed",
-  approved: "Approved",
-  skipped: "Skipped",
-  rejected: "Rejected"
+  dry_run_passed: "Проверено",
+  approved: "Согласовано",
+  skipped: "Пропущено",
+  rejected: "Отклонено",
+  publishing: "Публикуется",
+  publish_unknown: "Требуется сверка",
+  unknown: "Исход неизвестен"
 });
 
 const riskLabels = {
@@ -83,21 +85,11 @@ const riskLabels = {
 };
 
 const pillarLabels = {
-  cases: "Cases",
-  errors: "Errors",
-  breakdowns: "Breakdowns",
-  mini_guides: "Mini guides",
-  personal_experience: "Personal"
+  cases: "Кейсы", errors: "Ошибки", breakdowns: "Разборы", mini_guides: "Мини-гайды", personal_experience: "Личный опыт"
 };
-
 const ctaLabels = {
-  checklist: "Checklist",
-  audit: "Audit",
-  consultation: "Consult",
-  template: "Template",
-  case_study: "Case study",
-  newsletter: "Newsletter",
-  none: "None"
+  checklist: "Чек-лист", audit: "Аудит", consultation: "Консультация", template: "Шаблон",
+  case_study: "Кейс", newsletter: "Рассылка", none: "Без призыва"
 };
 
 const queueColors = {
@@ -159,8 +151,9 @@ function publishTiming(settings, now) {
 function statusTone(status) {
   if (status === "posted" || status === "completed" || status === "dry_run_completed") return "success";
   if (status === "approved" || status === "dry_run_passed") return "success";
-  if (status === "queued" || status === "running") return "info";
-  if (status === "blocked" || status === "failed" || status === "rejected") return "warning";
+  if (status === "queued" || status === "running" || status === "publishing") return "info";
+  if (status === "failed" || status === "rejected") return "error";
+  if (status === "blocked" || status === "publish_unknown" || status === "unknown") return "warning";
   return "draft";
 }
 
@@ -183,124 +176,98 @@ function MetricCard({ icon: Icon, label, value, trend, tone }) {
   );
 }
 
-function QueueItemActions({ item, runningAction, settings, accounts = [], onAccountAssign, onDryRun, onQueueAction, onPublish }) {
-  const isPublishing = runningAction === `publish-${item.id}`;
+const editableStatuses = new Set(["draft", "queued", "blocked", "failed", "dry_run_completed", "dry_run_passed", "approved"]);
 
-  return (
-    <div className="queue-item-actions">
-      <select className="account-select" aria-label="X account for this post" value={item.xAccountId || ""} disabled={runningAction === `account-${item.id}`} onChange={(event) => onAccountAssign?.(item.id, event.target.value)}>
-        <option value="">Choose X account</option>
-        {accounts.filter((account) => account.status === "active").map((account) => <option key={account.id} value={account.id}>@{account.username}</option>)}
-      </select>
-      <button
-        type="button"
-        className="row-button"
-        disabled={runningAction === `dry-${item.id}` || item.status === "rejected" || item.status === "skipped"}
-        onClick={() => onDryRun(item.id)}
-      >
-        <Play size={15} aria-hidden="true" />
-        Dry-run
-      </button>
-      <div className="row-actions">
-        <button
-          type="button"
-          className="row-button success"
-          aria-label="Approve after dry-run"
-          disabled={runningAction === `approve-${item.id}` || item.status !== "dry_run_passed"}
-          onClick={() => onQueueAction(item.id, "approve")}
-          title="Approve after dry-run"
-        >
-          <Check size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="row-button"
-          aria-label="Skip post"
-          disabled={runningAction === `skip-${item.id}` || item.status === "posted"}
-          onClick={() => onQueueAction(item.id, "skip")}
-          title="Skip"
-        >
-          Skip
-        </button>
-        <button
-          type="button"
-          className="row-button warning"
-          aria-label="Reject post"
-          disabled={runningAction === `reject-${item.id}` || item.status === "posted"}
-          onClick={() => onQueueAction(item.id, "reject")}
-          title="Reject"
-        >
-          <XCircle size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="row-button publish"
-          aria-label={isPublishing ? "Publishing post" : "Publish approved post"}
-          aria-busy={isPublishing}
-          disabled={isPublishing || item.status !== "approved" || settings?.dryRun || !settings?.postingEnabled}
-          onClick={() => onPublish(item.id)}
-          title={isPublishing ? "Publishing post" : "Publish approved post"}
-        >
-          {isPublishing ? <LoaderCircle className="publish-spinner" size={15} aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
-        </button>
-      </div>
-    </div>
-  );
+function QueueAccount({ item, accounts, disabled, onChange }) {
+  const active = accounts.filter((account) => account.status === "active");
+  const selected = accounts.find((account) => account.id === item.xAccountId);
+  if (!editableStatuses.has(item.status)) return <span>{selected ? "@" + selected.username : "—"}</span>;
+  return <select className="account-select" aria-label="Аккаунт X для поста" value={item.xAccountId || ""} disabled={disabled} onChange={(event) => onChange(item.id, event.target.value)}>
+    <option value="">Выбрать аккаунт X</option>
+    {item.xAccountId && !active.some((account) => account.id === item.xAccountId) ?
+      <option value={item.xAccountId}> {selected ? "@" + selected.username + " · требуется переподключение" : "Аккаунт недоступен"}</option> : null}
+    {active.map((account) => <option key={account.id} value={account.id}>@{account.username}</option>)}
+  </select>;
 }
 
-function QueueCard({ item, runningAction, settings, accounts, onAccountAssign, onDryRun, onQueueAction, onPublish }) {
-  const riskTone = item.risk === "low" ? "low" : "medium";
+function QueueItemActions({ item, runningAction, settings, accounts, onDryRun, onQueueAction, onPublish, onReconcile }) {
+  if (item.status === "publish_unknown") {
+    return <div className="queue-item-actions">
+      <p className="action-note">Проверьте аккаунт X перед повторной отправкой.</p>
+      <button className="row-button" type="button" disabled={Boolean(runningAction)} onClick={() => onReconcile(item)}>Сверить публикацию</button>
+    </div>;
+  }
+  if (item.status === "publishing") return <span role="status">Отправляется…</span>;
+  if (!editableStatuses.has(item.status)) return <span>Работа завершена</span>;
 
-  return (
-    <article className="queue-card">
-      <div className="queue-card-header">
-        <div className="queue-card-tags">
-          <span>{pillarLabels[item.pillar] || item.pillar || "Без рубрики"}</span>
-          <span>#{item.id}</span>
-        </div>
-        <StatusBadge status={item.status} />
+  const isApproved = item.status === "approved";
+  const hasAccount = accounts.some((account) => account.id === item.xAccountId && account.status === "active");
+  const reason = !isApproved ? "" : settings?.dryRun || !settings?.postingEnabled ? "Публикация отключена в настройках."
+    : !hasAccount ? "Выберите подключённый аккаунт X." : "";
+  const mainAction = isApproved ? ["Опубликовать", Send, () => onPublish(item)]
+    : item.status === "dry_run_passed" ? ["Согласовать", Check, () => onQueueAction(item.id, "approve")]
+    : ["Пробный запуск", Play, () => onDryRun(item.id)];
+  const [label, Icon, action] = mainAction;
+
+  return <div className="queue-item-actions">
+    <button className="primary-button" type="button" disabled={Boolean(runningAction || reason)} onClick={action}><Icon size={16} aria-hidden="true" />{label}</button>
+    {reason ? <p className="action-note">{reason}</p> : null}
+    {item.status === "blocked" ? <p className="action-note">Текст требует проверки. Результат пробного запуска будет в деталях поста.</p> : null}
+    <details className="queue-secondary">
+      <summary>Другие действия</summary>
+      <div className="row-actions">
+        <button className="row-button" type="button" disabled={Boolean(runningAction)} onClick={() => onQueueAction(item.id, "skip")}>Пропустить</button>
+        <button className="row-button warning" type="button" disabled={Boolean(runningAction)} onClick={() => onQueueAction(item.id, "reject")}>Отклонить</button>
       </div>
-      <p className="queue-card-copy">{item.text}</p>
-      <div className="queue-card-meta">
-        <div>
-          <span>Риск</span>
-          <strong className={`risk ${riskTone}`}>
-            {item.risk === "low" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-            {riskLabels[item.risk] || item.risk}
-          </strong>
-        </div>
-        <div>
-          <span>CTA</span>
-          <strong>{ctaLabels[item.ctaType] || item.ctaType || "—"}</strong>
-        </div>
-        <div>
-          <span>Качество</span>
-          <strong>{item.qualityScore ?? "—"}</strong>
-        </div>
-        <div>
-          <span>Длина</span>
-          <strong>{item.textLength ?? "—"}</strong>
-        </div>
-      </div>
-      <details className="queue-card-details">
-        <summary>Детали поста</summary>
-        <dl>
-          <div><dt>Источник</dt><dd>{item.source || "—"}</dd></div>
-          <div><dt>UTM</dt><dd>{item.utmUrl ? <a className="utm-link" href={item.utmUrl} target="_blank" rel="noreferrer">Открыть ссылку</a> : "—"}</dd></div>
-        </dl>
-      </details>
-      <QueueItemActions
-        item={item}
-        runningAction={runningAction}
-        settings={settings}
-        accounts={accounts}
-        onAccountAssign={onAccountAssign}
-        onDryRun={onDryRun}
-        onQueueAction={onQueueAction}
-        onPublish={onPublish}
-      />
-    </article>
-  );
+    </details>
+  </div>;
+}
+
+function QueueDetails({ item, runs }) {
+  const history = runs.filter((run) => run.queueItemId === item.id).slice(0, 5);
+  return <details className="queue-card-details">
+    <summary>Детали поста</summary>
+    <dl>
+      <div><dt>ID</dt><dd>{item.id}</dd></div>
+      <div><dt>Длина в X</dt><dd>{item.textLength ?? "—"} / 280</dd></div>
+      <div><dt>Качество</dt><dd>{item.qualityScore ?? "—"}</dd></div>
+      <div><dt>Риск</dt><dd>{riskLabels[item.risk] || "—"}</dd></div>
+      <div><dt>Следующий шаг</dt><dd>{ctaLabels[item.ctaType] || "—"}</dd></div>
+      <div><dt>UTM</dt><dd>{item.utmUrl ? <a className="utm-link" href={item.utmUrl} target="_blank" rel="noreferrer">Открыть ссылку с меткой</a> : "—"}</dd></div>
+      <div><dt>Источник</dt><dd>{item.source || "—"}</dd></div>
+      {history.length ? <div><dt>История запусков</dt><dd><ul>{history.map((run) => <li key={run.id}>{statusLabels[run.status] || run.status}{run.message ? " · " + run.message : ""}</li>)}</ul></dd></div> : null}
+    </dl>
+  </details>;
+}
+
+function ConfirmDialog({ title, children, controls, busy, onClose }) {
+  const dialog = useRef(null);
+  const cancel = useRef(null);
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    const trigger = document.activeElement;
+    node.showModal();
+    cancel.current?.focus();
+    return () => {
+      node.close();
+      requestAnimationFrame(() => {
+        if (trigger?.isConnected && !trigger.disabled) trigger.focus();
+        else document.getElementById("queue")?.focus();
+      });
+    };
+  }, []);
+
+  return <dialog ref={dialog} className="confirm-dialog" aria-labelledby="confirm-title" onCancel={(event) => {
+    event.preventDefault();
+    if (!busy) onClose();
+  }}>
+    <h2 id="confirm-title">{title}</h2>
+    {children}
+    <div className="confirm-actions">
+      <button ref={cancel} type="button" className="ghost-button" disabled={busy} onClick={onClose}>Отмена</button>
+      {controls}
+    </div>
+  </dialog>;
 }
 
 function buildQueueMix(items) {
@@ -337,7 +304,7 @@ function routeFromLocation() {
   if (window.location.pathname === "/trend-radar" || window.location.pathname === "/trend-radar/") {
     return { view: "trend", sessionNumber: null };
   }
-  return { view: "dashboard", sessionNumber: null };
+  return { view: "dashboard", sessionNumber: null, section: window.location.hash === "#queue" ? "queue" : null };
 }
 
 function PasswordLoginScreen({ onAccepted }) {
@@ -410,20 +377,23 @@ function Dashboard({ onLogout, identityKey }) {
   const [health, setHealth] = useState(null);
   const [query, setQuery] = useState("");
   const [pillarFilter, setPillarFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [runningAction, setRunningAction] = useState("");
   const publishRequestLock = useRef(false);
   const [route, setRoute] = useState(routeFromLocation);
-  const [pendingSection, setPendingSection] = useState("");
+  const [confirmation, setConfirmation] = useState(null);
+  const [notice, setNotice] = useState("");
+  const studioDrafts = useRef(new Map());
+  const refreshRequest = useRef(0);
   const [now, setNow] = useState(() => Date.now());
   const [accounts, setAccounts] = useState([]);
-  const [accountBusy, setAccountBusy] = useState(false);
   const view = route.view;
 
   const refresh = useCallback(async () => {
-    setError("");
-    const [healthData, settingsData, queueData, runsData, accountsData] = await Promise.all([
+    const request = ++refreshRequest.current;
+    const results = await Promise.allSettled([
       getHealth(),
       getSettings(),
       getQueue(),
@@ -431,11 +401,16 @@ function Dashboard({ onLogout, identityKey }) {
       getXAccounts()
     ]);
 
-    setHealth(healthData);
-    setSettings(settingsData);
-    setQueue(queueData.items || []);
-    setRuns(runsData.items || []);
-    setAccounts(accountsData || []);
+    if (request !== refreshRequest.current) return;
+    const [healthData, settingsData, queueData, runsData, accountsData] = results;
+    if (healthData.status === "fulfilled") setHealth(healthData.value);
+    if (settingsData.status === "fulfilled") setSettings(settingsData.value);
+    if (queueData.status === "fulfilled") setQueue(queueData.value.items || []);
+    if (runsData.status === "fulfilled") setRuns(runsData.value.items || []);
+    if (accountsData.status === "fulfilled") setAccounts(accountsData.value || []);
+    const labels = ["бэкенд", "настройки", "очередь", "история запусков", "аккаунты X"];
+    const unavailable = labels.filter((_, index) => results[index].status === "rejected");
+    if (unavailable.length) throw new Error(`Не удалось обновить данные: ${unavailable.join(", ")}.`);
   }, []);
 
   useEffect(() => {
@@ -445,65 +420,73 @@ function Dashboard({ onLogout, identityKey }) {
   }, [refresh]);
 
   useEffect(() => {
-    if (view !== "dashboard" || !pendingSection) return;
-    document.getElementById(pendingSection)?.scrollIntoView({ behavior: "smooth", block: "start" });
-    setPendingSection("");
-  }, [view, pendingSection]);
+    if (view === "dashboard" && route.section === "queue") {
+      const heading = document.getElementById("queue");
+      heading?.scrollIntoView({ block: "start" });
+      heading?.focus({ preventScroll: true });
+    } else {
+      window.scrollTo({ top: 0 });
+    }
+  }, [route, view]);
 
   useEffect(() => {
+    if (view !== "dashboard" || route.section) return undefined;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [route.section, view]);
 
   useEffect(() => {
     const syncRoute = () => setRoute(routeFromLocation());
     window.addEventListener("popstate", syncRoute);
-    return () => window.removeEventListener("popstate", syncRoute);
+    window.addEventListener("hashchange", syncRoute);
+    return () => {
+      window.removeEventListener("popstate", syncRoute);
+      window.removeEventListener("hashchange", syncRoute);
+    };
   }, []);
 
-  function showDashboardSection(section) {
-    window.history.replaceState(null, "", `#${section}`);
-    setPendingSection(section);
-    setRoute({ view: "dashboard", sessionNumber: null });
+  function navigate(path) {
+    if (path !== window.location.pathname + window.location.hash) window.history.pushState(null, "", path);
+    setRoute(routeFromLocation());
   }
 
-  function openStudio(sessionNumber = null) {
-    const path = sessionNumber ? `/ai-studio/s/${sessionNumber}` : "/ai-studio";
-    window.history.pushState(null, "", path);
-    setRoute({ view: "studio", sessionNumber });
-  }
-
-  function openDashboard() {
-    window.history.pushState(null, "", "/");
-    setRoute({ view: "dashboard", sessionNumber: null });
-  }
-
-  function openTrendRadar() {
-    window.history.pushState(null, "", "/trend-radar");
-    setRoute({ view: "trend", sessionNumber: null });
-  }
+  function showQueue() { navigate("/#queue"); }
+  function openStudio(sessionNumber = null) { navigate(sessionNumber ? "/ai-studio/s/" + sessionNumber : "/ai-studio"); }
+  function openDashboard() { navigate("/"); }
+  function openTrendRadar() { navigate("/trend-radar"); }
 
   const filteredQueue = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return queue.filter((item) => {
       const matchesPillar = pillarFilter === "all" || item.pillar === pillarFilter;
       const matchesQuery = !normalized || item.text.toLowerCase().includes(normalized) || item.id.includes(normalized);
-      return matchesPillar && matchesQuery;
+      return matchesPillar && matchesQuery && (statusFilter === "all" || item.status === statusFilter);
     });
-  }, [queue, query, pillarFilter]);
+  }, [queue, query, pillarFilter, statusFilter]);
 
   const queueMix = useMemo(() => buildQueueMix(queue), [queue]);
   const runChart = useMemo(() => buildRunChart(runs), [runs]);
   const blockedCount = queue.filter((item) => item.status === "blocked").length;
-  const approvedCount = queue.filter((item) => item.status === "approved").length;
   const latestRun = runs[0];
   const nextPublishTiming = publishTiming(settings, now);
+  const hasPublishing = queue.some((item) => item.status === "publishing");
+  const needsAttention = queue.filter((item) => editableStatuses.has(item.status) || item.status === "publish_unknown");
+  const needsReconciliation = queue.filter((item) => item.status === "publish_unknown").length;
+  const emptyQueue = queue.length ? "По текущим фильтрам постов нет." : "В очереди пока нет постов.";
+
+  useEffect(() => {
+    if (!hasPublishing) return undefined;
+    const timer = window.setInterval(() => refresh().catch((err) => setError(err.message)), 2500);
+    return () => window.clearInterval(timer);
+  }, [hasPublishing, refresh]);
 
   async function handleDryRun(itemId) {
     setRunningAction(`dry-${itemId}`);
     setError("");
+    setNotice("");
     try {
-      await startDryRun(itemId);
+      const result = await startDryRun(itemId);
+      setNotice(result.status === "completed" ? "Проверка пройдена. Пост можно согласовать." : "Проверка не пройдена. Причина указана в деталях поста.");
       await refresh();
     } catch (err) {
       setError(err.message);
@@ -530,17 +513,29 @@ function Dashboard({ onLogout, identityKey }) {
     }
   }
 
-  async function handlePublish(itemId) {
-    if (publishRequestLock.current) return;
-
+  async function confirmPublish(outcome) {
+    if (!confirmation || publishRequestLock.current) return;
+    const { kind, item } = confirmation;
     publishRequestLock.current = true;
-    setRunningAction(`publish-${itemId}`);
+    setRunningAction(kind + "-" + item.id);
     setError("");
+    setNotice("");
     try {
-      await startPublish(itemId, true);
+      if (kind === "publish") {
+        await startPublish(item.id, true, item.updatedAt);
+        setNotice("Публикация запущена.");
+      } else if (kind === "reconcile") {
+        await reconcilePublish(item.id, outcome);
+        setNotice("Итог сверки сохранён.");
+      } else {
+        await disconnectXAccount(item.id);
+        setNotice("Аккаунт отключён.");
+      }
+      setConfirmation(null);
       await refresh();
     } catch (err) {
       setError(err.message);
+      setConfirmation(null);
     } finally {
       setRunningAction("");
       publishRequestLock.current = false;
@@ -574,19 +569,19 @@ function Dashboard({ onLogout, identityKey }) {
         </div>
 
         <nav>
-          <button type="button" aria-label="Обзор" className={view === "dashboard" ? "active" : ""} onClick={openDashboard}>
+          <button type="button" aria-label="Обзор" aria-current={view === "dashboard" && !route.section ? "page" : undefined} className={view === "dashboard" && !route.section ? "active" : ""} onClick={openDashboard}>
             <BarChart3 size={18} aria-hidden="true" />
             Обзор
           </button>
-          <button type="button" aria-label="AI Studio" className={view === "studio" ? "active" : ""} onClick={() => openStudio()}>
+          <button type="button" aria-label="AI Studio" aria-current={view === "studio" ? "page" : undefined} className={view === "studio" ? "active" : ""} onClick={() => openStudio()}>
             <Sparkles size={18} aria-hidden="true" />
             AI Studio
           </button>
-          <button type="button" aria-label="Радар AI-возможностей" className={view === "trend" ? "active" : ""} onClick={openTrendRadar}>
+          <button type="button" aria-label="Радар AI-возможностей" aria-current={view === "trend" ? "page" : undefined} className={view === "trend" ? "active" : ""} onClick={openTrendRadar}>
             <RadioTower size={18} aria-hidden="true" />
-            Радар AI-возможностей
+            Радар
           </button>
-          <button type="button" aria-label="Очередь" onClick={() => showDashboardSection("queue")}>
+          <button type="button" aria-label="Очередь" aria-current={route.section === "queue" ? "page" : undefined} className={route.section === "queue" ? "active" : ""} onClick={showQueue}>
             <CalendarClock size={18} aria-hidden="true" />
             Очередь
           </button>
@@ -600,58 +595,36 @@ function Dashboard({ onLogout, identityKey }) {
       </aside>
 
       {view === "studio" ? (
-          <section className="content"><AiStudio key={`ai-studio-${identityKey}`} sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { window.history.pushState(null, "", "/#queue"); setPendingSection("queue"); setRoute({ view: "dashboard", sessionNumber: null }); refresh().catch((err) => setError(err.message)); }} /></section>
+          <section className="content"><AiStudio key={`ai-studio-${identityKey}-${route.sessionNumber ?? "new"}`} drafts={studioDrafts} sessionNumber={route.sessionNumber} onNavigateSession={openStudio} onNavigateTrendRadar={openTrendRadar} onDraftCreated={() => { setQuery(""); setPillarFilter("all"); setStatusFilter("all"); showQueue(); refresh().catch((err) => setError(err.message)); }} /></section>
       ) : view === "trend" ? (
         <section className="content"><TrendRadar /></section>
       ) : (
       <section className="content" id="overview">
         <header className="topbar">
-          <div>
-            <p className="eyebrow">Живая панель</p>
-            <h1>Очередь, пробные запуски и состояние бэкенда</h1>
-          </div>
-          <div className="topbar-actions">
-            <label className="search-box">
-              <Search size={18} aria-hidden="true" />
-              <input
-                type="search"
-                placeholder="Поиск по очереди"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </label>
-            <label className="select-box">
-              <select value={pillarFilter} onChange={(event) => setPillarFilter(event.target.value)}>
-                <option value="all">All pillars</option>
-                {Object.entries(pillarLabels).map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="Обновить данные"
-              onClick={() => refresh().catch((err) => setError(err.message))}
-            >
-              <RefreshCw size={18} aria-hidden="true" />
-            </button>
-          </div>
+          <h1>{route.section === "queue" ? "Очередь публикаций" : "Обзор"}</h1>
+          <button type="button" className="ghost-button" onClick={() => { setError(""); refresh().catch((err) => setError(err.message)); }}>
+            <RefreshCw size={16} aria-hidden="true" /> Обновить данные
+          </button>
         </header>
+        {error ? <section className="state-banner error" role="alert"><AlertTriangle size={18} aria-hidden="true" />{error}</section> : null}
+        {notice ? <p className="state-banner" role="status">{notice}</p> : null}
+        {loading ? <p className="state-banner" role="status">Загружаю данные…</p> : null}
 
-        {error ? (
-          <section className="state-banner error">
-            <AlertTriangle size={18} aria-hidden="true" />
-            <span>{error}</span>
-          </section>
-        ) : null}
-
-        {loading ? (
-          <section className="state-banner">
-            <Clock3 size={18} aria-hidden="true" />
-            <span>Загружаю данные backend...</span>
-          </section>
-        ) : null}
+        {!route.section ? <>
+        <section className="overview-readiness" aria-label="Готовность сервисов">
+          <span><i data-ready={Boolean(health?.status === "ok")} /> Бэкенд · {health?.status === "ok" ? "Доступен" : loading ? "Проверяю" : "Недоступен"}</span>
+          <span><i data-ready={accounts.some((account) => account.status === "active")} /> X · {accounts.some((account) => account.status === "active") ? "Аккаунт готов" : "Требуется подключение"}</span>
+        </section>
+        <section className="panel attention-panel">
+          <div>
+            <h2>Требует внимания</h2>
+            <p>{needsAttention.length ? "Постов к проверке и публикации: " + needsAttention.length : "Новых задач для очереди нет."}</p>
+            {needsReconciliation ? <p>Требуется сверка с X: {needsReconciliation}</p> : null}
+          </div>
+          <button type="button" className="primary-button" onClick={needsAttention.length ? showQueue : () => openStudio()}>
+            {needsAttention.length ? "Открыть очередь" : "Новая сессия"}
+          </button>
+        </section>
 
         <section className="metrics-grid" aria-label="Ключевые метрики">
           <MetricCard
@@ -680,27 +653,23 @@ function Dashboard({ onLogout, identityKey }) {
         <section className="panel account-panel" aria-labelledby="x-accounts-title">
           <div className="panel-header">
             <div>
-              <p className="eyebrow">X publishing</p>
-              <h2 id="x-accounts-title">Connected X accounts</h2>
+              <h2 id="x-accounts-title">Аккаунты X</h2>
             </div>
-            <button className="primary-button" type="button" onClick={connectXAccount}>Connect account</button>
+            <button className="primary-button" type="button" disabled={!settings?.xOAuthConfigured} onClick={connectXAccount}>Подключить аккаунт</button>
           </div>
+          {settings && !settings.xOAuthConfigured ? <p className="action-note">Серверная настройка OAuth X ещё не завершена.</p> : null}
           {accounts.length ? (
             <div className="account-list">
               {accounts.map((account) => (
                 <div className="account-row" key={account.id}>
                   <div><strong>@{account.username}</strong><span>{account.name}</span></div>
-                  <span className={`badge ${account.status === "active" ? "success" : "warning"}`}>{account.status === "active" ? "Ready" : "Reconnect"}</span>
-                  <button className="row-button warning" type="button" disabled={accountBusy} onClick={async () => {
-                    setAccountBusy(true);
-                    try { await disconnectXAccount(account.id); await refresh(); }
-                    catch (err) { setError(err.message); }
-                    finally { setAccountBusy(false); }
-                  }}>Disconnect</button>
+                  <span className={`badge ${account.status === "active" ? "success" : "warning"}`}>{account.status === "active" ? "Готов к публикации" : account.status === "disconnected" ? "Отключён" : "Требуется переподключение"}</span>
+                  {account.status !== "disconnected" ? <button className="row-button warning" type="button" disabled={Boolean(runningAction)}
+                    onClick={() => setConfirmation({ kind: "disconnect", item: account })}>Отключить</button> : null}
                 </div>
               ))}
             </div>
-          ) : <div className="empty-state">Connect an X account before assigning it to a post.</div>}
+          ) : <div className="empty-state">Подключите аккаунт X, чтобы назначать его постам.</div>}
         </section>
 
         <section className="dashboard-grid">
@@ -719,13 +688,14 @@ function Dashboard({ onLogout, identityKey }) {
                     <XAxis dataKey="status" axisLine={false} tickLine={false} />
                     <YAxis allowDecimals={false} axisLine={false} tickLine={false} width={46} />
                     <Tooltip />
-                    <Bar dataKey="count" name="Запуски" fill="#0f766e" radius={[6, 6, 0, 0]} />
+                    <Bar dataKey="count" name="Запуски" fill="#4657bd" radius={[6, 6, 0, 0]} isAnimationActive={false} />
                   </BarChart>
                 </ResponsiveContainer>
               ) : (
                 <div className="empty-state">Запусков пока нет. Запустите пробный запуск из очереди.</div>
               )}
             </div>
+            {runChart.length ? <ul className="numeric-legend">{runChart.map((entry) => <li key={entry.status}>{entry.status} <strong>{entry.count}</strong></li>)}</ul> : null}
           </article>
 
           <article className="panel compact-panel">
@@ -740,7 +710,7 @@ function Dashboard({ onLogout, identityKey }) {
                 <>
                   <ResponsiveContainer width="100%" height={210}>
                     <PieChart>
-                      <Pie data={queueMix} dataKey="value" nameKey="name" innerRadius={54} outerRadius={78} paddingAngle={4}>
+                      <Pie data={queueMix} dataKey="value" nameKey="name" innerRadius={54} outerRadius={78} paddingAngle={4} isAnimationActive={false}>
                         {queueMix.map((entry) => (
                           <Cell key={entry.name} fill={entry.color} />
                         ))}
@@ -752,7 +722,7 @@ function Dashboard({ onLogout, identityKey }) {
                     {queueMix.map((entry) => (
                       <span key={entry.name}>
                         <i style={{ background: entry.color }} />
-                        {entry.name}
+                        {entry.name} <strong>{entry.value}</strong>
                       </span>
                     ))}
                   </div>
@@ -771,10 +741,10 @@ function Dashboard({ onLogout, identityKey }) {
               </div>
             </div>
             <div className="settings-list">
-              <span>OAuth X: <strong>{settings?.xOAuthConfigured ? "configured" : "not configured"}</strong></span>
-              <span>X accounts: <strong>{accounts.length}</strong></span>
+              <span>OAuth X <strong>{settings?.xOAuthConfigured ? "Настроен" : "Требуется настройка"}</strong></span>
+              <span>Аккаунты X <strong>{accounts.length}</strong></span>
               <span>Мин. интервал: <strong>{settings?.minPostIntervalMinutes ?? "-"} мин</strong></span>
-              <div className="publish-timing" aria-live="polite">
+              <div className="publish-timing">
                 <div className="publish-timing-header">
                   <span>Следующая публикация</span>
                   <strong className={nextPublishTiming.available ? "available" : "waiting"}>{nextPublishTiming.message}</strong>
@@ -786,111 +756,64 @@ function Dashboard({ onLogout, identityKey }) {
           </article>
         </section>
 
-        <section className="panel table-panel" id="queue">
-          <div className="panel-header">
-            <div>
-              <p className="eyebrow">Очередь</p>
-              <h2>Посты из источника данных бэкенда</h2>
-            </div>
-            <div className="table-actions">
-              <button type="button" className="ghost-button" onClick={() => refresh().catch((err) => setError(err.message))}>
-                <RefreshCw size={16} aria-hidden="true" />
-                Обновить
-              </button>
-            </div>
+        </> : <section className="panel queue-panel" id="queue" tabIndex={-1} aria-label="Очередь">
+          <div className="queue-filters">
+            <label>Поиск по постам
+              <span className="search-box"><Search size={17} aria-hidden="true" />
+                <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
+              </span>
+            </label>
+            <label>Рубрика
+              <select value={pillarFilter} onChange={(event) => setPillarFilter(event.target.value)}>
+                <option value="all">Все рубрики</option>
+                {Object.entries(pillarLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            <label>Статус
+              <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+                <option value="all">Все статусы</option>
+                {[...new Set(queue.map((item) => item.status))].map((value) => <option key={value} value={value}>{statusLabels[value] || value}</option>)}
+              </select>
+            </label>
           </div>
-
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Pillar</th>
-                  <th>CTA</th>
-                  <th>Quality</th>
-                  <th>UTM</th>
-                  <th>Текст</th>
-                  <th>Статус</th>
-                  <th>Длина</th>
-                  <th>Риск</th>
-                  <th>Источник</th>
-                  <th>Действие</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredQueue.map((item) => (
-                  <tr key={item.id}>
-                    <td data-label="ID">{item.id}</td>
-                    <td data-label="Рубрика">{pillarLabels[item.pillar] || item.pillar || "-"}</td>
-                    <td data-label="CTA">{ctaLabels[item.ctaType] || item.ctaType || "-"}</td>
-                    <td data-label="Качество">{item.qualityScore ?? "-"}</td>
-                    <td data-label="UTM">
-                      {item.utmUrl ? (
-                        <a className="utm-link" href={item.utmUrl} target="_blank" rel="noreferrer">Preview</a>
-                      ) : (
-                        "-"
-                      )}
-                    </td>
-                    <td data-label="Текст" data-field="content">
-                      <div className="post-title">
-                        <strong>{item.text}</strong>
-                      </div>
-                    </td>
-                    <td data-label="Статус">
-                      <StatusBadge status={item.status} />
-                    </td>
-                    <td data-label="Длина">{item.textLength}</td>
-                    <td data-label="Риск">
-                      <span className={`risk ${item.risk === "low" ? "low" : "medium"}`}>
-                        {item.risk === "low" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-                        {riskLabels[item.risk] || item.risk}
-                      </span>
-                    </td>
-                    <td data-label="Источник">{item.source}</td>
-                    <td data-label="Действия" data-field="actions">
-                      <QueueItemActions
-                        item={item}
-                        runningAction={runningAction}
-                        settings={settings}
-                        accounts={accounts}
-                        onAccountAssign={handleAccountAssignment}
-                        onDryRun={handleDryRun}
-                        onQueueAction={handleQueueAction}
-                        onPublish={handlePublish}
-                      />
-                    </td>
-                  </tr>
-                ))}
-                {!filteredQueue.length ? (
-                  <tr>
-                    <td colSpan="11">
-                      <div className="empty-state">По текущему фильтру постов нет.</div>
-                    </td>
-                  </tr>
-                ) : null}
-              </tbody>
-            </table>
+          <div className="queue-list" aria-busy={loading}>
+            {filteredQueue.length ? <div className="queue-columns" aria-hidden="true"><span>Пост</span><span>Статус</span><span>Аккаунт</span><span>Действие</span></div> : null}
+            {filteredQueue.map((item) => <article className="queue-row" key={item.id}>
+              <div className="queue-post">
+                <small>{pillarLabels[item.pillar] || "Без рубрики"}</small>
+                <p>{item.text}</p>
+                <QueueDetails item={item} runs={runs} />
+              </div>
+              <div><StatusBadge status={item.status} /></div>
+              <div><QueueAccount item={item} accounts={accounts} disabled={Boolean(runningAction)} onChange={handleAccountAssignment} /></div>
+              <QueueItemActions item={item} runningAction={runningAction} accounts={accounts} settings={settings}
+                onDryRun={handleDryRun} onQueueAction={handleQueueAction}
+                onPublish={(item) => setConfirmation({ kind: "publish", item })}
+                onReconcile={(item) => setConfirmation({ kind: "reconcile", item })} />
+            </article>)}
+            {!filteredQueue.length && !loading && !error ? <p className="empty-state">{emptyQueue}</p> : null}
           </div>
-          <div className="queue-cards" aria-label="Посты в очереди">
-            {filteredQueue.map((item) => (
-              <QueueCard
-                key={item.id}
-                item={item}
-                runningAction={runningAction}
-                settings={settings}
-                accounts={accounts}
-                onAccountAssign={handleAccountAssignment}
-                onDryRun={handleDryRun}
-                onQueueAction={handleQueueAction}
-                onPublish={handlePublish}
-              />
-            ))}
-            {!filteredQueue.length ? <div className="empty-state">По текущему фильтру постов нет.</div> : null}
-          </div>
-        </section>
+        </section>}
 
       </section>
       )}
+      {confirmation ? <ConfirmDialog
+        title={confirmation.kind === "publish" ? "Подтвердить публикацию" : confirmation.kind === "reconcile" ? "Сверить публикацию" : "Отключить аккаунт X"}
+        busy={Boolean(runningAction)} onClose={() => setConfirmation(null)}
+        controls={confirmation.kind === "reconcile" ? <>
+          <button type="button" className="ghost-button" disabled={Boolean(runningAction)} onClick={() => confirmPublish("not_posted")}>Поста в X нет</button>
+          <button type="button" className="primary-button" disabled={Boolean(runningAction)} onClick={() => confirmPublish("posted")}>Пост опубликован</button>
+        </> : <button type="button" className="primary-button" disabled={Boolean(runningAction)} onClick={() => confirmPublish()}>
+          {runningAction ? "Отправляю…" : confirmation.kind === "publish" ? "Опубликовать в X" : "Отключить аккаунт"}
+        </button>}
+      >
+        {confirmation.kind === "disconnect" ? <p>Аккаунт @{confirmation.item.username} станет недоступен для назначенных постов. Чтобы опубликовать их, переподключите аккаунт или выберите другой.</p> : <>
+          <p>Аккаунт {accounts.find((account) => account.id === confirmation.item.xAccountId)?.username
+            ? "@" + accounts.find((account) => account.id === confirmation.item.xAccountId).username : "X"}</p>
+          <blockquote>{confirmation.item.text}</blockquote>
+          {confirmation.kind === "reconcile" ? <p>Проверьте, появился ли именно этот пост в X. При выборе «Поста в X нет» запись вернётся к согласованным и снова будет доступна для плановой отправки.</p> : null}
+        </>}
+      </ConfirmDialog> : null}
     </main>
   );
 }
@@ -898,26 +821,42 @@ function Dashboard({ onLogout, identityKey }) {
 function App() {
   const [session, setSession] = useState(null);
 
+  const [sessionError, setSessionError] = useState("");
+  const [sessionRequest, setSessionRequest] = useState(0);
+
   useEffect(() => {
     let active = true;
+    setSessionError("");
     setUnauthorizedHandler(() => {
-      if (active) setSession({ authenticated: false, passwordAccepted: false });
+      if (active) {
+        setSessionError("");
+        setSession({ authenticated: false, passwordAccepted: false });
+      }
     });
-    getAuthSession()
-      .then((nextSession) => {
-        if (active) setSession(nextSession);
-      })
-      .catch(() => {
-        if (active) setSession({ authenticated: false, passwordAccepted: false });
-      });
+    getAuthSession().then((nextSession) => {
+      if (!active) return;
+      if (typeof nextSession?.passwordAccepted !== "boolean" || typeof nextSession?.authenticated !== "boolean") {
+        setSessionError("Сервис авторизации временно недоступен.");
+      } else {
+        setSession(nextSession);
+      }
+    }).catch((err) => {
+      if (active && err.name !== "AuthenticationError") setSessionError("Сервис авторизации временно недоступен.");
+    });
     return () => {
       active = false;
       setUnauthorizedHandler(null);
     };
-  }, []);
+  }, [sessionRequest]);
 
+  if (sessionError) {
+    return <main className="login-page"><section className="login-card" aria-labelledby="login-error-title">
+      <h1 id="login-error-title">Сервис авторизации недоступен</h1><p role="alert">{sessionError}</p>
+      <button className="primary-button" type="button" onClick={() => setSessionRequest((attempt) => attempt + 1)}>Повторить</button>
+    </section></main>;
+  }
   if (session === null) {
-    return <main className="login-page"><div className="state-banner">Проверяю сессию…</div></main>;
+    return <main className="login-page"><div className="state-banner" role="status">Проверяю сессию…</div></main>;
   }
   if (!session.passwordAccepted) return <PasswordLoginScreen onAccepted={setSession} />;
   if (!session.authenticated) return <XLoginScreen />;

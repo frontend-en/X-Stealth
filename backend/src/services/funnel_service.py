@@ -8,7 +8,7 @@ from io import StringIO
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
-from src.api.schemas import QueueItem
+from src.api.schemas import QueueItem, valid_target_url
 from src.database import PostgresStore
 
 
@@ -20,7 +20,7 @@ class FunnelService:
         self.user_id = _require_owner(user_id)
 
     def build_utm_url(self, item: QueueItem) -> str | None:
-        if not item.targetUrl:
+        if not item.targetUrl or not valid_target_url(item.targetUrl):
             return None
         return build_utm_url(
             item.targetUrl,

@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from urllib.parse import urlparse
 
-from src.api.schemas import CtaType, PostPillar, QualityResult, QueueItem
+from src.api.schemas import CtaType, PostPillar, QualityResult, QueueItem, valid_target_url
 from src.config import BACKEND_ROOT
 from src.services.funnel_service import build_utm_url
 from src.services.queue_service import validate_post_text
@@ -49,7 +48,7 @@ class QualityService:
             pass
         elif not item.targetUrl:
             errors.append("Target URL is required.")
-        elif not self._looks_like_url(item.targetUrl):
+        elif not valid_target_url(item.targetUrl):
             errors.append("Target URL must be an absolute http(s) URL.")
 
         if not item.utmCampaign:
@@ -68,7 +67,7 @@ class QualityService:
 
         score = self._score(validation.textLength, errors, warnings, item)
         utm_url = None
-        if item.targetUrl and self._looks_like_url(item.targetUrl):
+        if item.targetUrl and valid_target_url(item.targetUrl):
             utm_url = build_utm_url(
                 item.targetUrl,
                 campaign=item.utmCampaign or item.pillar or "offer_engine",
@@ -96,11 +95,6 @@ class QualityService:
             return fallback
         loaded = {str(item["id"]) for item in raw.get(key, []) if isinstance(item, dict) and item.get("id")}
         return loaded or fallback
-
-    @staticmethod
-    def _looks_like_url(value: str) -> bool:
-        parsed = urlparse(value)
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
     @staticmethod
     def _has_cta_signal(text: str) -> bool:

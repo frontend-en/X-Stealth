@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
 from src.database import TENANT_STATE_TABLES, PostgresStore
+from src.services.queue_service import QueueService, QueueTransitionError
 
 
 POSTGRES_DSN = os.getenv("TEST_POSTGRES_DSN", "").strip()
@@ -201,7 +203,7 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(all(count == 0 for count in ownerless.values()), ownerless)
         self.assertTrue(
-            {"004_tenant_ownership", "005_tenant_ownership_hardening", "006_pipeline_agent_config_ids"}
+            {"004_tenant_ownership", "005_tenant_ownership_hardening", "006_pipeline_agent_config_ids", "007_product_catalog"}
             <= migration_versions
         )
         self.assertIn("(status, scheduled_for)", indexes["queue_items_due_idx"])
@@ -214,10 +216,10 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             indexes["conversations_user_session_idx"],
         )
         self.assertIn(
-            "UNIQUE INDEX trend_reports_user_date_idx",
-            indexes["trend_reports_user_date_idx"],
+            "INDEX trend_reports_history_idx",
+            indexes["trend_reports_history_idx"],
         )
-        self.assertIn("(user_id, report_date)", indexes["trend_reports_user_date_idx"])
+        self.assertIn("(user_id, report_date)", indexes["trend_reports_history_idx"])
 
         owned_rows, owned_total = store.queue_items(limit=10, user_id=owner)
         foreign_rows, foreign_total = store.queue_items(limit=10, user_id="user-b")
@@ -230,6 +232,37 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
             store.upsert_queue_item({**item, "userId": "user-b", "text": "foreign overwrite"})
         self.assertEqual(store.queue_item("queue-clean", user_id=owner)["text"], item["text"])
         self.assertIsNone(store.queue_item("queue-clean", user_id="user-b"))
+
+    def test_publication_lease_and_same_day_history_survive_concurrency(self) -> None:
+        store = PostgresStore(self.dsn)
+        store.bootstrap()
+        queue = QueueService(store, "owner")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            items = list(pool.map(lambda _: queue.create_item(
+                "How to test publish safety", idempotency_key="same-candidate",
+            ), range(8)))
+        self.assertEqual({item.id for item in items}, {"same-candidate"})
+        self.assertEqual(queue.list_items()[1], 1)
+        queue.skip_item(items[0].id)
+        with self.assertRaises(QueueTransitionError):
+            queue.mark_dry_run_passed(items[0], run_id="stale", quality_score=95, utm_url=None)
+
+        self.assertTrue(store.claim_publish_lock("original"))
+        self.assertFalse(store.claim_publish_lock("replacement"))
+        with psycopg.connect(self.dsn) as connection:
+            connection.execute("UPDATE publish_locks SET acquired_at = NOW() - INTERVAL '6 minutes'")
+        self.assertTrue(store.claim_publish_lock("replacement"))
+        store.release_publish_lock("original")
+        self.assertTrue(store.publish_locked())
+        store.release_publish_lock("replacement")
+        self.assertFalse(store.publish_locked())
+
+        now = datetime.now(timezone.utc)
+        report = {"userId": "owner", "reportDate": now.date().isoformat(), "createdAt": now.isoformat(), "status": "running"}
+        self.assertTrue(store.insert_trend_report({"id": "first", **report}))
+        self.assertTrue(store.insert_trend_report({"id": "same-day", **report}))
+        self.assertTrue(store.finish_trend_report({"id": "first", **report, "status": "completed"}))
+        self.assertFalse(store.finish_trend_report({"id": "first", **report, "status": "failed"}))
 
     def _load_d62a926_schema(self) -> None:
         with psycopg.connect(self.dsn) as connection:

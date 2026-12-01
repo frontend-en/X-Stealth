@@ -33,7 +33,9 @@ from src.api.schemas import (
     ConversationListResponse,
     CreatePipelineDraftRequest,
     CreatePipelineDraftResponse,
+    CatalogProduct,
     PipelineAgentConfig,
+    ProductBrief,
     UpdatePipelineAgentRequest,
     PipelineRun,
     PasswordLoginRequest,
@@ -41,8 +43,10 @@ from src.api.schemas import (
     CreateAgentDraftRequest,
     DraftProposal,
     HealthResponse,
+    QueueItem,
     QueueItemDetail,
     QueueListResponse,
+    ReconcilePublishRequest,
     RunDetail,
     RunListResponse,
     StartPublishRequest,
@@ -65,8 +69,9 @@ from src.database import PostgresStore
 from src.logging_config import setup_logging
 from src.services.artifact_service import ArtifactService
 from src.services.funnel_service import FunnelService
+from src.services.product_catalog import ProductCatalog, ProductNotFound
 from src.services.quality_service import QualityService
-from src.services.queue_service import QueueService, validate_post_text
+from src.services.queue_service import QueueService, QueueTransitionError, validate_post_text
 from src.services.run_service import RunService
 from src.services.settings_service import get_public_settings
 from src.services.trend_radar import TrendRadarService
@@ -106,6 +111,14 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(QueueTransitionError)
+async def queue_transition_error(_: Request, exc: QueueTransitionError) -> JSONResponse:
+    error = api_error(409, "QUEUE_TRANSITION_BLOCKED", str(exc))
+    return JSONResponse({"detail": error.detail}, status_code=error.status_code)
+
+
 AUTH_COOKIE_NAME = "x_autoposter_session"
 PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
 app.state.dashboard_auth = DashboardAuth()
@@ -264,6 +277,12 @@ def get_pipeline_orchestrator(
             orchestrator = PipelineOrchestrator(settings, store, user_id=user_id)
             orchestrators[user_id] = orchestrator
         return orchestrator
+
+
+def get_product_catalog(
+    store: Annotated[PostgresStore, Depends(get_store)], user: Annotated[dict, Depends(get_current_user)],
+) -> ProductCatalog:
+    return ProductCatalog(store, user["id"])
 
 
 def get_trend_radar_service(
@@ -531,18 +550,12 @@ def update_queue_item(
 ) -> QueueItemDetail:
     if request.xAccountId and not oauth.account_for_user(user["id"], request.xAccountId):
         raise api_error(404, "X_ACCOUNT_NOT_FOUND", "Selected X account was not found.")
-    item = queue_service.update_item(
-        item_id,
-        text=request.text,
-        pillar=request.pillar,
-        cta_type=request.ctaType,
-        target_url=request.targetUrl,
-        utm_campaign=request.utmCampaign,
-        utm_content=request.utmContent,
-        notes=request.notes,
-        scheduled_for=request.scheduledFor,
-        x_account_id=request.xAccountId,
-    )
+    aliases = {
+        "ctaType": "cta_type", "targetUrl": "target_url", "utmCampaign": "utm_campaign",
+        "utmContent": "utm_content", "scheduledFor": "scheduled_for", "xAccountId": "x_account_id",
+    }
+    changes = {aliases.get(name, name): value for name, value in request.model_dump(exclude_unset=True).items()}
+    item = queue_service.update_item(item_id, **changes)
     if item is None:
         raise api_error(404, "NOT_FOUND", "Queue item was not found.", {"itemId": item_id})
     runs = [run for run in run_service.list_runs(limit=200) if run.queueItemId == item_id]
@@ -638,6 +651,20 @@ def _owned_queue_item_or_404(queue_service: QueueService, item_id: str) -> Queue
     return item
 
 
+@app.post("/api/v1/queue/{item_id}/reconcile-publish")
+def reconcile_queue_publish(
+    item_id: str,
+    request: ReconcilePublishRequest,
+    queue_service: Annotated[QueueService, Depends(get_queue_service)],
+    funnel: Annotated[FunnelService, Depends(get_funnel_service)],
+) -> QueueItem:
+    item = queue_service.reconcile_publish(item_id, posted=request.outcome == "posted")
+    if item is None:
+        raise api_error(404, "NOT_FOUND", "Queue item was not found.", {"itemId": item_id})
+    funnel.log_event(item, status=f"publish_reconciled_{request.outcome}")
+    return item
+
+
 @app.post("/api/v1/runs/dry-run", response_model=StartRunResponse)
 def start_dry_run(
     request: StartRunRequest,
@@ -661,7 +688,9 @@ async def start_publish(
     allowed, reason = run_service.can_start_publish(request.queueItemId)
     if not allowed:
         raise api_error(409, "POSTING_DISABLED", reason or "Publishing is disabled.")
-    run = run_service.start_publish(request.queueItemId)
+    run = run_service.start_publish(request.queueItemId, expected_updated_at=request.expectedUpdatedAt)
+    if run.status == "blocked":
+        raise api_error(409, "PUBLISH_BLOCKED", run.message or "Publishing is unavailable.")
     return StartRunResponse(runId=run.id, status=run.status)
 
 
@@ -755,6 +784,34 @@ def list_pipeline_agents(
     return orchestrator.list_agent_configs()
 
 
+@app.get("/api/v1/products", response_model=list[CatalogProduct])
+def list_products(catalog: Annotated[ProductCatalog, Depends(get_product_catalog)]) -> list[CatalogProduct]:
+    return catalog.list()
+
+
+@app.post("/api/v1/products", response_model=CatalogProduct, status_code=201)
+def create_product(brief: ProductBrief, catalog: Annotated[ProductCatalog, Depends(get_product_catalog)]) -> CatalogProduct:
+    return catalog.create(brief)
+
+
+@app.get("/api/v1/products/{product_id}", response_model=CatalogProduct)
+def get_product(product_id: str, catalog: Annotated[ProductCatalog, Depends(get_product_catalog)]) -> CatalogProduct:
+    try:
+        return catalog.get(product_id)
+    except ProductNotFound as exc:
+        raise api_error(404, "NOT_FOUND", str(exc), {"productId": product_id}) from exc
+
+
+@app.put("/api/v1/products/{product_id}", response_model=CatalogProduct)
+def update_product(
+    product_id: str, brief: ProductBrief, catalog: Annotated[ProductCatalog, Depends(get_product_catalog)],
+) -> CatalogProduct:
+    try:
+        return catalog.update(product_id, brief)
+    except ProductNotFound as exc:
+        raise api_error(404, "NOT_FOUND", str(exc), {"productId": product_id}) from exc
+
+
 @app.put("/api/v1/pipeline-agents/{agent_id}", response_model=PipelineAgentConfig)
 def update_pipeline_agent(
     agent_id: str,
@@ -816,7 +873,11 @@ async def create_chat_message(
     orchestrator: Annotated[PipelineOrchestrator, Depends(get_pipeline_orchestrator)],
 ) -> StartPipelineResponse:
     try:
-        message, run = orchestrator.start(conversation_id, request.content)
+        message, run = orchestrator.start(
+            conversation_id, request.content, custom_prompt=request.customPrompt, product_id=request.productId,
+        )
+    except ProductNotFound as exc:
+        raise api_error(404, "NOT_FOUND", str(exc), {"productId": request.productId}) from exc
     except ValueError as exc:
         raise api_error(404, "NOT_FOUND", str(exc), {"conversationId": conversation_id}) from exc
     return StartPipelineResponse(messageId=message.id, pipelineRunId=run.id)

@@ -73,10 +73,10 @@ make local-build
 make local-up
 ```
 
-The compose file starts PostgreSQL, the API, dashboard, and scheduler, reads the root `.env` when it
-exists, and mounts `backend/data/`, `backend/logs/`, `backend/screenshots/`,
-`backend/traces/`, and `backend/auth.json`. Logs are written to stdout,
-`backend/logs/bot.log`, and `backend/logs/error.log`.
+Local Compose reads the root `.env` and starts PostgreSQL, the API, dashboard,
+and scheduler. The API and scheduler share Docker volumes for `/app/data` and
+`/app/logs`. Use `make local-logs` to tail their stdout. File logs from earlier
+bind-mounted runs are still in `backend/logs/`.
 
 Runtime state is stored exclusively in PostgreSQL. The application does not
 read, write, or import JSONL/TXT state files.

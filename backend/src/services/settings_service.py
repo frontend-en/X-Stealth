@@ -6,6 +6,7 @@ from datetime import datetime
 
 from src.api.schemas import PublicSettingsResponse
 from src.config import Settings
+from src.services.x_oauth import XOAuthService
 
 
 def get_public_settings(
@@ -18,5 +19,5 @@ def get_public_settings(
         logsDir=settings.logs_dir.as_posix(),
         minPostIntervalMinutes=settings.min_post_interval_minutes,
         nextPublishAllowedAt=next_publish_allowed_at,
-        xOAuthConfigured=bool(settings.x_oauth_client_id and settings.x_oauth_redirect_uri),
+        xOAuthConfigured=XOAuthService.is_configured(settings),
     )

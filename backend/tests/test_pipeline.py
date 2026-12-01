@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 import json
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,7 @@ from src.api.schemas import (
     PipelineStage,
     PipelineUsage,
     PostCandidate,
+    ProductBrief,
     TrendReport,
     UpdatePipelineAgentRequest,
 )
@@ -95,11 +97,15 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
 
-    async def test_normalize_result_truncates_overlong_candidate(self) -> None:
+    async def test_normalize_result_uses_weighted_length_without_slicing_urls(self) -> None:
+        link = "https://example.com/" + "x" * 300
         result = StageResult.model_validate(
-            OpenAIStageClient._normalize_result({"summary": "ok", "candidates": [{"id": "candidate-1", "text": "x" * 281, "score": 8}]})
+            OpenAIStageClient._normalize_result({"summary": "ok", "candidates": [
+                {"id": "overlong", "text": "中" * 141, "score": 8},
+                {"id": "with-link", "text": link, "score": 8},
+            ]})
         )
-        self.assertEqual(len(result.candidates[0].text), 280)
+        self.assertEqual([candidate.text for candidate in result.candidates], [link])
         self.assertEqual(result.candidates[0].score, 80)
 
     async def test_response_usage_includes_tokens_search_and_current_model_price(self) -> None:
@@ -175,6 +181,64 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft.status, "draft")
         self.assertEqual(draft.userId, "user-a")
         self.assertEqual(QueueService(store, user_id="user-a").get_item(draft.id).text, finished.candidates[0].text)
+
+    async def test_concurrent_candidate_saves_return_one_row(self) -> None:
+        orchestrator, store = self._orchestrator()
+        conversation = orchestrator.create_conversation("Test")
+        _, run = orchestrator.start(conversation.id, "Draft an original post")
+        await orchestrator.tasks[run.id]
+
+        def save():
+            return orchestrator.create_draft(
+                run.id, "candidate-1", queue_service=QueueService(store, user_id="user-a"),
+            )
+
+        results = await asyncio.gather(*(asyncio.to_thread(save) for _ in range(8)))
+        self.assertEqual(len({item.id for item in results}), 1)
+        self.assertEqual(store.queue_items(10, user_id="user-a")[1], 1)
+
+    async def test_terminal_snapshot_closes_stream_immediately(self) -> None:
+        orchestrator, _ = self._orchestrator()
+        conversation = orchestrator.create_conversation("Test")
+        _, run = orchestrator.start(conversation.id, "Draft a post")
+        await orchestrator.tasks[run.id]
+        stream = orchestrator.stream(run.id)
+        self.assertIn("event: snapshot", await anext(stream))
+        with self.assertRaises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), timeout=0.2)
+
+    async def test_legacy_candidate_draft_is_reused_after_claim_and_edit(self) -> None:
+        orchestrator, store = self._orchestrator()
+        conversation = orchestrator.create_conversation("Test")
+        _, run = orchestrator.start(conversation.id, "Draft a post")
+        await orchestrator.tasks[run.id]
+        candidate = orchestrator.get_run(run.id).candidates[0]
+        queue = QueueService(store, "user-a")
+        legacy = queue.create_item(candidate.text, source=f"ai_studio:{run.id}")
+        original = orchestrator.create_draft(run.id, candidate.id, queue_service=queue)
+        self.assertEqual(original.id, legacy.id)
+        queue.update_item(legacy.id, text="Revised by the operator")
+        self.assertEqual(orchestrator.create_draft(run.id, candidate.id, queue_service=queue).id, legacy.id)
+        self.assertEqual(queue.list_items()[1], 1)
+
+    async def test_interrupted_run_resumes_with_original_task_and_options(self) -> None:
+        orchestrator, store = self._orchestrator()
+        conversation = orchestrator.create_conversation("Test")
+        product = orchestrator.products.create(ProductBrief(name="Example", description="Example product"))
+        message, run = orchestrator.start(conversation.id, "Original task", custom_prompt="Keep it concise", product_id=product.id)
+        task = orchestrator.tasks[run.id]
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        restarted, _ = self._orchestrator(store=store)
+        self.assertEqual(restarted.get_run(run.id).status, "interrupted")
+        restarted.retry(run.id)
+        await restarted.tasks[run.id]
+        finished = restarted.get_run(run.id)
+        self.assertEqual(finished.status, "completed")
+        self.assertEqual((finished.messageId, finished.product.id, finished.customPrompt),
+                         (message.id, product.id, "Keep it concise"))
 
     async def test_pipeline_rejects_a_draft_service_for_a_different_owner(self) -> None:
         orchestrator, store = self._orchestrator(user_id="user-a")
@@ -302,7 +366,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(guidance)
         self.assertIn("Philosophical Post framework", guidance["framework"])
         self.assertIn("exactly three concise candidates", guidance["stageFocus"])
-        self.assertIn("280 characters", guidance["framework"])
+        self.assertIn("280 weighted characters", guidance["framework"])
 
         researcher = next(item for item in run.stages if item.id == "trend_research")
         researcher_prompt = json.loads(orchestrator._prompt(run, "Draft a post", researcher))
@@ -326,22 +390,34 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         class FailingClient(FakeStageClient):
             def __init__(self) -> None:
                 self.failed = False
+                self.calls: list[tuple[str, str | None, str]] = []
 
             async def run(self, stage_id: str, prompt: str, *, use_web_search: bool) -> StageResult:
+                payload = json.loads(prompt)
+                self.calls.append((stage_id, payload["customPrompt"], payload["product"]["guidance"]))
                 if stage_id == "strategy" and not self.failed:
                     self.failed = True
                     raise RuntimeError("temporary error")
                 return await super().run(stage_id, prompt, use_web_search=use_web_search)
 
-        orchestrator, _ = self._orchestrator(FailingClient())
+        client = FailingClient()
+        orchestrator, store = self._orchestrator(client)
         conversation = orchestrator.create_conversation("Test")
-        _, run = orchestrator.start(conversation.id, "Draft a post")
+        custom_prompt = "Write for artists looking for TikTok creators."
+        brief = ProductBrief(name="Lumix", description="Find TikTok creators.", guidance="Focus on indie releases.")
+        product = orchestrator.products.create(brief)
+        _, run = orchestrator.start(conversation.id, "Draft a post", custom_prompt=custom_prompt, product_id=product.id)
         await orchestrator.tasks[run.id]
         self.assertEqual(orchestrator.get_run(run.id).status, "failed")
+        orchestrator.products.update(product.id, brief.model_copy(update={"guidance": "Focus on labels."}))
 
+        orchestrator, _ = self._orchestrator(client, store)
         orchestrator.retry(run.id)
         await orchestrator.tasks[run.id]
         self.assertEqual(orchestrator.get_run(run.id).status, "completed")
+        expected_stages = [stage.id for stage in run.stages]
+        expected_stages.insert(1, "strategy")
+        self.assertEqual(client.calls, [(stage_id, custom_prompt, brief.guidance) for stage_id in expected_stages])
 
     async def test_sessions_remain_durable_after_restart(self) -> None:
         store = InMemoryStore()

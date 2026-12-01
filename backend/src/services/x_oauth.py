@@ -285,15 +285,18 @@ class XOAuthService:
             raise XOAuthError("X API is temporarily unavailable.") from exc
 
     def _require_config(self) -> None:
-        if not all((self.settings.x_oauth_client_id, self.settings.x_oauth_client_secret, self.settings.x_oauth_redirect_uri, self.settings.x_token_encryption_key)):
-            raise XOAuthConfigurationError("X OAuth is not configured on this server.")
+        require_oauth_cipher(self.settings)
 
     def _cipher(self) -> Fernet:
-        self._require_config()
+        return require_oauth_cipher(self.settings)
+
+    @staticmethod
+    def is_configured(settings: Settings) -> bool:
         try:
-            return Fernet((self.settings.x_token_encryption_key or "").encode("ascii"))
-        except (ValueError, TypeError) as exc:
-            raise XOAuthConfigurationError("X_TOKEN_ENCRYPTION_KEY is invalid.") from exc
+            require_oauth_cipher(settings)
+        except XOAuthConfigurationError:
+            return False
+        return True
 
     @staticmethod
     def _decrypt(value: str | None) -> str | None:
@@ -313,3 +316,13 @@ class XOAuthService:
     @staticmethod
     def _public_account(account: dict[str, Any]) -> dict[str, Any]:
         return {key: account[key] for key in ("id", "xUserId", "username", "name", "status", "connectedAt")}
+
+
+def require_oauth_cipher(settings: Settings) -> Fernet:
+    if not all((settings.x_oauth_client_id, settings.x_oauth_client_secret, settings.x_oauth_redirect_uri,
+                settings.x_token_encryption_key)):
+        raise XOAuthConfigurationError("X OAuth is not configured on this server.")
+    try:
+        return Fernet((settings.x_token_encryption_key or "").encode("ascii"))
+    except (ValueError, TypeError) as exc:
+        raise XOAuthConfigurationError("X_TOKEN_ENCRYPTION_KEY is invalid.") from exc

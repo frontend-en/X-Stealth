@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Bot, CheckCircle2, Circle, ExternalLink, LoaderCircle, MessageSquare, Pencil, Plus, RefreshCw, Save, Send, Sparkles, Trash2, XCircle } from "lucide-react";
 import {
   API_BASE_URL,
@@ -10,10 +10,12 @@ import {
   getLatestTrendReport,
   getPipelineAgents,
   getPipelineRun,
+  getProducts,
   retryPipelineRun,
   sendChatMessage,
   updatePipelineAgent
 } from "../api/client";
+import ProductCatalog, { ProductBriefDetails } from "./ProductCatalog";
 
 const stageIcons = {
   trend_research: "01",
@@ -54,7 +56,9 @@ function StageStatus({ status }) {
 
 function formatSessionDate(value) {
   if (!value) return "";
-  return new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Дата неизвестна";
+  return new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
 function formatTokens(value) {
@@ -103,12 +107,29 @@ function statusLabel(status) {
   return { queued: "в очереди", running: "в работе", completed: "завершена", failed: "ошибка", interrupted: "прервана" }[status] || "без запусков";
 }
 
-export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateTrendRadar, onDraftCreated }) {
+const terminal = (run) => ["completed", "failed", "interrupted"].includes(run?.status);
+
+export default function AiStudio({ sessionNumber, drafts, onNavigateSession, onNavigateTrendRadar, onDraftCreated }) {
   const [sessions, setSessions] = useState([]);
   const [conversation, setConversation] = useState(null);
-  const [run, setRun] = useState(null);
-  const [text, setText] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [activeRun, setActiveRun] = useState(null);
+  const [selectedRun, setSelectedRun] = useState(null);
+  const run = !selectedRun || selectedRun.id === activeRun?.id ? activeRun : selectedRun;
+  const runningStage = run?.stages?.find((stage) => stage.status === "running");
+  const draftKey = sessionNumber ?? "new";
+  const [draft, setDraft] = useState(() => drafts.current.get(draftKey) || { text: "", customPrompt: "" });
+  const { text, customPrompt } = draft;
+  const [savedDrafts, setSavedDrafts] = useState({});
+  const [retrying, setRetrying] = useState(false);
+  const [sessionError, setSessionError] = useState(null);
+  const [historyError, setHistoryError] = useState("");
+  const [configsError, setConfigsError] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [progressOpen, setProgressOpen] = useState(false);
+  const [products, setProducts] = useState(null);
+  const [productLoadError, setProductLoadError] = useState("");
+  const [productSelection, setProductSelection] = useState(null);
+  const [loading, setLoading] = useState(Boolean(sessionNumber));
   const [sending, setSending] = useState(false);
   const [creatingDraft, setCreatingDraft] = useState("");
   const [deletingSession, setDeletingSession] = useState("");
@@ -124,157 +145,223 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   const sourceRef = useRef(null);
   const sourceGenerationRef = useRef(0);
 
-  const closeEventSource = useCallback((source = sourceRef.current, invalidate = true) => {
-    source?.close();
-    if (sourceRef.current === source) sourceRef.current = null;
-    if (invalidate) sourceGenerationRef.current += 1;
+  const mounted = useRef(false);
+  const productRequest = useRef(0);
+  const sessionRequest = useRef(0);
+  const submitLock = useRef(false);
+  const draftLock = useRef(false);
+  const newConversation = useRef(null);
+  const historyToggle = useRef(null);
+  const progressToggle = useRef(null);
+
+  const closeEventSource = useCallback(() => {
+    sourceRef.current?.close();
+    sourceRef.current = null;
+    sourceGenerationRef.current += 1;
   }, []);
 
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      closeEventSource();
+    };
+  }, [closeEventSource]);
+
+  function changeDraft(values) {
+    const next = { ...draft, ...values };
+    drafts.current.set(draftKey, next);
+    setDraft(next);
+  }
+
+  function togglePanel(open, setOpen, panelId, trigger) {
+    setOpen(open);
+    requestAnimationFrame(() => {
+      if (!mounted.current) return;
+      if (open) document.getElementById(panelId)?.focus();
+      else trigger.current?.focus();
+    });
+  }
+
   const refreshSessions = useCallback(async () => {
-    const data = await getConversations();
-    setSessions(data.items || []);
+    try {
+      const data = await getConversations();
+      if (!mounted.current) return;
+      if (!Array.isArray(data?.items)) throw new Error("Некорректный ответ истории.");
+      setSessions(data.items);
+      setHistoryError("");
+    } catch (err) {
+      if (mounted.current) setHistoryError(err.message);
+    }
   }, []);
 
   const refreshAgentConfigs = useCallback(async () => {
-    const items = await getPipelineAgents();
-    setAgentConfigs(items || []);
+    try {
+      const items = await getPipelineAgents();
+      if (!mounted.current) return;
+      if (!Array.isArray(items)) throw new Error("Некорректный ответ настроек агентов.");
+      setAgentConfigs(items);
+      setConfigsError("");
+    } catch (err) {
+      if (mounted.current) setConfigsError(err.message);
+    }
   }, []);
 
-  const connect = useCallback((runId, conversationNumber = sessionNumber) => {
+  const connect = useCallback((runId) => {
     closeEventSource();
     const generation = sourceGenerationRef.current;
     const source = new EventSource(`${API_BASE_URL}/api/v1/pipeline-runs/${runId}/events`, { withCredentials: true });
     sourceRef.current = source;
-    const isCurrentGeneration = () => sourceGenerationRef.current === generation;
-    const refreshTerminalState = async () => {
-      try {
-        const [sessionsData, latestConversation] = await Promise.all([
-          getConversations(),
-          conversationNumber ? getConversationBySessionNumber(conversationNumber) : Promise.resolve(null)
-        ]);
-        if (!isCurrentGeneration()) return;
-        setSessions(sessionsData.items || []);
-        if (latestConversation) setConversation(latestConversation);
-      } catch {
-        // A replacement stream or unmount must never surface stale state.
-      }
-    };
+    let finished = false;
+    const current = () => mounted.current && sourceGenerationRef.current === generation;
+    function applyRun(next) {
+      if (!current() || finished || next.id !== runId) return;
+      setActiveRun(next);
+      if (!terminal(next)) return;
+      finished = true;
+      source.close();
+      getConversationBySessionNumber(sessionNumber).then((data) => {
+        if (current() && data?.sessionNumber === sessionNumber) setConversation(data);
+      }).catch(() => {
+        if (current()) setError("Результат сохранён. Перезагрузите сессию, чтобы обновить переписку.");
+      });
+      void refreshSessions();
+    }
     const update = (event) => {
-      if (!isCurrentGeneration()) return;
       const payload = JSON.parse(event.data);
-      const next = payload.run || payload;
-      setRun(next);
-      if (["completed", "failed", "interrupted"].includes(next.status)) {
-        closeEventSource(source, false);
-        void refreshTerminalState();
-      }
+      applyRun(payload.run || payload);
     };
     ["snapshot", "run_started", "stage_started", "stage_completed", "stage_failed", "candidate_ready", "run_completed", "run_queued"].forEach((name) => source.addEventListener(name, update));
-    source.onerror = async () => {
-      if (!isCurrentGeneration()) return;
-      try {
-        const next = await getPipelineRun(runId);
-        if (!isCurrentGeneration()) return;
-        setRun(next);
-        if (["completed", "failed", "interrupted"].includes(next.status)) {
-          closeEventSource(source, false);
-          await refreshTerminalState();
-        }
-      } catch {
-        // EventSource reconnects while the backend is available.
-      }
+    source.onerror = () => {
+      if (!current() || finished) return;
+      getPipelineRun(runId).then((next) => {
+        if (terminal(next)) applyRun(next);
+      }).catch(() => {});
     };
   }, [closeEventSource, refreshSessions, sessionNumber]);
 
-  const loadSession = useCallback(async (number) => {
-    const data = await getConversationBySessionNumber(number);
-    setConversation(data);
-    const latestRun = data.runs?.[0] || null;
-    setRun(latestRun);
-    if (latestRun && !["completed", "failed", "interrupted"].includes(latestRun.status)) connect(latestRun.id, data.sessionNumber);
-    return data;
-  }, [connect]);
-
-  useEffect(() => {
-    let cancelled = false;
-    closeEventSource();
+  const loadSession = useCallback(async () => {
+    if (!sessionNumber) return;
+    const request = ++sessionRequest.current;
+    const current = () => mounted.current && sessionRequest.current === request;
     setLoading(true);
-    setError("");
-    setConversation(null);
-    setRun(null);
-
-    async function initialise() {
-      try {
-        await Promise.all([refreshSessions(), refreshAgentConfigs()]);
-        if (sessionNumber) await loadSession(sessionNumber);
-      } catch (err) {
-        if (!cancelled) setError(err.message);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
+    try {
+      const data = await getConversationBySessionNumber(sessionNumber);
+      if (!current()) return;
+      if (data?.sessionNumber !== sessionNumber) throw new Error("Сервер вернул некорректную сессию.");
+      setConversation(data);
+      setSessionError(null);
+      const latestRun = data.runs?.[0] || null;
+      setActiveRun(latestRun);
+      if (latestRun && !terminal(latestRun)) connect(latestRun.id);
+    } catch (err) {
+      if (current()) setSessionError(err);
+    } finally {
+      if (current()) setLoading(false);
     }
-
-    initialise();
-    return () => {
-      cancelled = true;
-      closeEventSource();
-    };
-  }, [closeEventSource, sessionNumber, loadSession, refreshAgentConfigs, refreshSessions]);
+  }, [connect, sessionNumber]);
 
   useEffect(() => {
-    getLatestTrendReport().then(setTrendReport).catch(() => setTrendReport(null));
+    void loadSession();
+    void refreshSessions();
+    void refreshAgentConfigs();
+    getLatestTrendReport().then((report) => {
+      if (mounted.current) setTrendReport(report);
+    }).catch(() => {});
+  }, [loadSession, refreshAgentConfigs, refreshSessions]);
+
+  const refreshProducts = useCallback(async () => {
+    const request = ++productRequest.current;
+    try {
+      const items = await getProducts();
+      if (!mounted.current || request !== productRequest.current) return;
+      if (!Array.isArray(items)) throw new Error("Некорректный ответ каталога.");
+      setProducts(items);
+      setProductLoadError("");
+    } catch (err) {
+      if (mounted.current && request === productRequest.current) setProductLoadError(err.message);
+    }
   }, []);
+
+  useEffect(() => { void refreshProducts(); }, [refreshProducts]);
+
+  const lastProduct = conversation?.runs?.[0]?.product;
+  const selectedProductId = productSelection ?? lastProduct?.id ?? "";
+
+  function onProductSaved(product, created) {
+    if (!mounted.current) return;
+    setProducts((items) => [product, ...(items || []).filter((item) => item.id !== product.id)]);
+    if (created) setProductSelection(product.id);
+    void refreshProducts();
+  }
 
   async function submit(event) {
     event.preventDefault();
-    if (!text.trim() || sending) return;
+    if (!text.trim() || submitLock.current || loading || (sessionNumber && !conversation)) return;
+    submitLock.current = true;
     setSending(true);
     setError("");
     try {
-      let activeConversation = conversation;
-      if (!activeConversation) {
-        const created = await createConversation();
-        activeConversation = { id: created.id, sessionNumber: created.sessionNumber, messages: [], runs: [] };
-        setConversation(activeConversation);
-        onNavigateSession?.(created.sessionNumber);
+      const activeConversation = conversation || newConversation.current || await createConversation();
+      if (!sessionNumber) newConversation.current = activeConversation;
+      if (!mounted.current) return;
+      const response = await sendChatMessage(activeConversation.id, text.trim(), customPrompt.trim(), selectedProductId);
+      if (!mounted.current) return;
+      changeDraft({ text: "", customPrompt: "" });
+      if (!sessionNumber) {
+        onNavigateSession?.(activeConversation.sessionNumber);
+        return;
       }
-      const response = await sendChatMessage(activeConversation.id, text.trim());
-      setText("");
-      const next = await getPipelineRun(response.pipelineRunId);
-      setRun(next);
-      await loadSession(activeConversation.sessionNumber);
-      await refreshSessions();
-      connect(response.pipelineRunId, activeConversation.sessionNumber);
+      closeEventSource();
+      setSelectedRun(null);
+      setActiveRun(null);
+      try {
+        const data = await getConversationBySessionNumber(sessionNumber);
+        if (mounted.current && data?.sessionNumber === sessionNumber) setConversation(data);
+      } catch {
+        if (mounted.current) setError("Задача отправлена. Переписка обновится после завершения.");
+      }
+      if (mounted.current) connect(response.pipelineRunId);
+      void refreshSessions();
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
     } finally {
-      setSending(false);
+      submitLock.current = false;
+      if (mounted.current) setSending(false);
     }
   }
 
   async function retry() {
-    if (!run) return;
+    if (!run || retrying || sending) return;
+    setRetrying(true);
     setError("");
     try {
       const next = await retryPipelineRun(run.id);
-      setRun(next);
-      connect(next.id, conversation?.sessionNumber);
+      if (!mounted.current) return;
+      setActiveRun(next);
+      setSelectedRun(null);
+      connect(next.id);
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
+    } finally {
+      if (mounted.current) setRetrying(false);
     }
   }
 
   async function createDraft(candidateId) {
-    if (!run) return;
+    if (!run || draftLock.current) return;
+    const key = `${run.id}:${candidateId}`;
+    draftLock.current = true;
     setCreatingDraft(candidateId);
     setError("");
     try {
       const created = await createPipelineDraft(run.id, candidateId);
-      onDraftCreated?.(created.id);
+      if (mounted.current) setSavedDrafts((items) => ({ ...items, [key]: created.id }));
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
     } finally {
-      setCreatingDraft("");
+      draftLock.current = false;
+      if (mounted.current) setCreatingDraft("");
     }
   }
 
@@ -322,8 +409,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   function selectRun(runId) {
     const selected = conversation?.runs?.find((item) => item.id === runId);
     if (!selected) return;
-    setRun(selected);
-    if (!["completed", "failed", "interrupted"].includes(selected.status)) connect(selected.id);
+    setSelectedRun(selected);
   }
 
   async function removeSession(session) {
@@ -336,15 +422,12 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
       if (session.sessionNumber === sessionNumber) closeEventSource();
       await deleteConversation(session.id);
       await refreshSessions();
-      if (session.sessionNumber === sessionNumber) {
-        setConversation(null);
-        setRun(null);
-        onNavigateSession?.(null);
-      }
+      drafts.current.delete(session.sessionNumber);
+      if (mounted.current && session.sessionNumber === sessionNumber) onNavigateSession?.(null);
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
     } finally {
-      setDeletingSession("");
+      if (mounted.current) setDeletingSession("");
     }
   }
 
@@ -352,26 +435,26 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
     <section className="ai-studio" aria-label="AI Studio">
       <header className="studio-header">
         <div>
-          <p className="eyebrow">AI Studio</p>
-          <h1>{conversation ? `Сессия №${conversation.sessionNumber}` : "Новая сессия"}</h1>
-          <p>Исследование, редактура и проверка создают черновик. Публикация всегда остаётся отдельным ручным шагом.</p>
+          <h1>{sessionNumber ? `Сессия №${sessionNumber}` : "Новая сессия"}</h1>
         </div>
         <Sparkles size={28} aria-hidden="true" />
       </header>
 
-      {error ? <div className="state-banner error"><XCircle size={18} />{error}</div> : null}
+      {error ? <div className="state-banner error" role="alert"><XCircle size={18} />{error}</div> : null}
 
       <div className="studio-workspace">
-        <aside className="panel session-history" aria-label="История сессий">
+        <aside id="studio-history" tabIndex={-1} className="panel session-history" data-open={historyOpen} aria-label="История сессий">
           <div className="panel-header">
             <div><p className="eyebrow">История</p><h2>Сессии</h2></div>
             <button type="button" className="icon-button" aria-label="Новая сессия" title="Новая сессия" onClick={() => onNavigateSession?.(null)}><Plus size={18} /></button>
           </div>
+          <button type="button" className="ghost-button mobile-panel-close" onClick={() => togglePanel(false, setHistoryOpen, "studio-history", historyToggle)}>Свернуть историю</button>
           <button type="button" className="ghost-button session-new-button" onClick={() => onNavigateSession?.(null)}><Plus size={16} />Новая сессия</button>
+          {historyError ? <div className="state-banner error" role="alert">История недоступна. <button type="button" className="ghost-button" onClick={refreshSessions}>Повторить</button></div> : null}
           <div className="session-list">
             {sessions.map((session) => (
               <div className={`session-card ${session.sessionNumber === sessionNumber ? "active" : ""}`} key={session.sessionNumber}>
-                <button type="button" className="session-card-open" onClick={() => onNavigateSession?.(session.sessionNumber)}>
+                <button type="button" className="session-card-open" aria-current={session.sessionNumber === sessionNumber ? "page" : undefined} onClick={() => onNavigateSession?.(session.sessionNumber)}>
                   <span>Сессия №{session.sessionNumber}</span>
                   <strong>{session.title}</strong>
                   <small>{formatSessionDate(session.updatedAt)} · {statusLabel(session.lastRunStatus)}</small>
@@ -387,19 +470,53 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
                 ><Trash2 size={16} /></button>
               </div>
             ))}
-            {!sessions.length && !loading ? <div className="empty-state">История появится после первой генерации.</div> : null}
+            {!sessions.length && !loading && !historyError ? <div className="empty-state">История появится после первой генерации.</div> : null}
           </div>
         </aside>
 
         <div className="studio-main">
-          {sessionNumber && !conversation && !loading ? <div className="state-banner">Сессия №{sessionNumber} не найдена. Выберите существующую или начните новую.</div> : null}
-          {trendReport?.status === "completed" ? <section className="studio-trend-context">
-            <div><p className="eyebrow">Контекст Радара AI-возможностей</p><strong>{trendReport.topic}</strong><span>{trendReport.opportunity?.revenueModel || "Модель дохода уточняется"} · {trendReport.sources?.length || 0} источников</span></div>
-            <button type="button" className="ghost-button" onClick={() => onNavigateTrendRadar?.()}>Открыть радар</button>
-          </section> : null}
+          <div className="studio-mobile-actions">
+            <button ref={historyToggle} className="ghost-button" type="button" aria-expanded={historyOpen} aria-controls="studio-history" onClick={() => togglePanel(!historyOpen, setHistoryOpen, "studio-history", historyToggle)}>Сессии</button>
+            <button ref={progressToggle} className="ghost-button" type="button" aria-expanded={progressOpen} aria-controls="studio-progress" onClick={() => togglePanel(!progressOpen, setProgressOpen, "studio-progress", progressToggle)}>Агенты и прогресс</button>
+            {run ? <span className="studio-mobile-status" role="status">{statusLabel(run.status)}{runningStage?.russianName ? " · " + runningStage.russianName : ""}</span> : null}
+          </div>
+          {loading ? <p className="state-banner" role="status">Загружаю сессию…</p> : null}
+          {!loading && sessionError ? <div className="state-banner error" role="alert">
+            {sessionError.status === 404 ? "Сессия не найдена." : "Не удалось загрузить сессию. " + sessionError.message}
+            {sessionError.status !== 404 ? <button type="button" className="ghost-button" onClick={loadSession}>Повторить</button> : null}
+          </div> : null}
           <div className="studio-grid">
             <article className="panel studio-chat">
               <div className="panel-header"><div><p className="eyebrow">Диалог</p><h2>{conversation?.title || "Задача для главного агента"}</h2></div><MessageSquare size={20} /></div>
+              {(!sessionNumber || conversation) ? <form className="chat-compose" onSubmit={submit}>
+                <div className="studio-product-select">
+                  <label htmlFor="studio-product">Продукт</label>
+                  <select id="studio-product" value={selectedProductId} onChange={(event) => setProductSelection(event.target.value)} disabled={sending || loading}>
+                    <option value="">Без продукта</option>
+                    {lastProduct && !products?.some((item) => item.id === lastProduct.id) ? <option value={lastProduct.id}>{lastProduct.name}</option> : null}
+                    {products?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                  </select>
+                </div>
+                <div className="studio-task">
+                  <label htmlFor="studio-task">Задача</label>
+                  <textarea id="studio-task" value={text} onChange={(event) => changeDraft({ text: event.target.value })} maxLength={4000} disabled={sending} placeholder="Например, подготовь пост о типичной ошибке в B2B-воронке" />
+                </div>
+                <details className="chat-custom-prompt chat-prompt-editor">
+                  <summary>Дополнительные инструкции</summary>
+                  <textarea
+                    aria-label="Дополнительные инструкции для этого запуска"
+                    value={customPrompt}
+                    onChange={(event) => changeDraft({ customPrompt: event.target.value })}
+                    maxLength={6000}
+                    disabled={sending}
+                    placeholder="Для этого запуска укажите продукт, аудиторию, тон и следующий шаг для читателя."
+                  />
+                </details>
+                <button className="primary-button" type="submit" disabled={sending || loading || retrying || !text.trim()}>
+                  <Send size={16} /> {sending ? "Запускаю" : conversation ? "Запустить генерацию" : "Создать сессию и запустить"}
+                </button>
+              </form> : null}
+              <ProductCatalog products={products} selectedId={selectedProductId} loadError={productLoadError} onRetry={refreshProducts} onSave={onProductSaved} />
               <div className="chat-history">
                 {conversation?.messages?.map((message) => {
                   const messageRun = message.role === "user" ? conversation.runs?.find((item) => item.messageId === message.id) : null;
@@ -407,22 +524,23 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
                     <div className={`chat-message ${message.role}`} key={message.id}>
                       <strong>{message.role === "user" ? "Вы" : "Chief Agent"}</strong>
                       <p>{message.content}</p>
+                      {messageRun?.product ? <ProductBriefDetails product={messageRun.product} /> : null}
+                      {messageRun?.customPrompt ? <details className="chat-custom-prompt">
+                        <summary>Кастомный промпт</summary>
+                        <p>{messageRun.customPrompt}</p>
+                      </details> : null}
                       {messageRun ? <button type="button" className="chat-run-link" onClick={() => selectRun(messageRun.id)}>Открыть генерацию</button> : null}
                     </div>
                   );
                 })}
-                {!conversation?.messages?.length && !loading ? <div className="empty-state">Опишите идею, аудиторию или ссылку на исследование. Первая отправка создаст новую сессию.</div> : null}
+                {!conversation?.messages?.length && !loading && !sessionError ? <div className="empty-state">Опишите идею, аудиторию или ссылку на исследование. Результат появится в этой переписке.</div> : null}
               </div>
-              <form className="chat-compose" onSubmit={submit}>
-                <textarea value={text} onChange={(event) => setText(event.target.value)} maxLength={4000} placeholder="Например: подготовь пост о типичной ошибке в B2B-воронке…" />
-                <button className="primary-button" type="submit" disabled={sending || loading || !text.trim()}>
-                  <Send size={16} /> {sending ? "Запускаю" : conversation ? "Запустить pipeline" : "Создать сессию и запустить"}
-                </button>
-              </form>
+
             </article>
 
-            <aside className="panel pipeline-panel">
+            <aside id="studio-progress" tabIndex={-1} className="panel pipeline-panel" data-open={progressOpen}>
               <div className="panel-header"><div><p className="eyebrow">Pipeline</p><h2>Агенты и прогресс</h2></div><Bot size={20} /></div>
+              <button type="button" className="ghost-button mobile-panel-close" onClick={() => togglePanel(false, setProgressOpen, "studio-progress", progressToggle)}>Свернуть прогресс</button>
               {conversation?.runs?.length ? <label className="run-picker">Генерация<select value={run?.id || ""} onChange={(event) => selectRun(event.target.value)}>{conversation.runs.map((item) => <option key={item.id} value={item.id}>{formatSessionDate(item.createdAt)} · {statusLabel(item.status)}</option>)}</select></label> : null}
               <div className="pipeline-progress"><span style={{ width: `${run?.progress || 0}%` }} /></div>
               <p className="progress-label">{run ? `${run.progress}% · ${statusLabel(run.status)}` : "Ожидание задачи"}</p>
@@ -430,13 +548,14 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
                 <div><p className="eyebrow">Расход генерации</p><strong>{run.usage.pricingAvailable ? formatUsd(run.usage.totalCostUsd) : "Цена не задана"}</strong></div>
                 <span>{formatTokens(run.usage.inputTokens + run.usage.outputTokens)} токенов · {run.usage.webSearchCalls ? `${run.usage.webSearchCalls} поиск` : "без поиска"}</span>
               </section> : null}
+              {configsError ? <div className="state-banner error" role="alert">Настройки агентов недоступны. <button className="ghost-button" type="button" onClick={refreshAgentConfigs}>Повторить</button></div> : null}
               <div className="agent-cards">
                 {(run?.stages || (agentConfigs.length ? agentConfigs : defaultStages)).map((stage) => {
                   const profile = agentProfiles[stage.id] || { tint: "#64748b", shade: "#e7edf4" };
                   const editableConfig = agentConfigs.find((item) => item.id === stage.id) || stage;
                   const isEditing = editingAgentId === stage.id && agentDraft?.id === stage.id;
                   return (
-                    <details className={`agent-card ${stage.status || "pending"}`} key={stage.id} open={openAgentId === stage.id} onToggle={(event) => setOpenAgentId(event.currentTarget.open ? stage.id : "")}>
+                    <details className={`agent-card ${stage.status || "pending"}`} key={stage.id} open={openAgentId === stage.id} onToggle={(event) => { const { open } = event.currentTarget; setOpenAgentId((current) => open ? stage.id : current === stage.id ? "" : current); }}>
                       <summary>
                         <span className="agent-identity" aria-hidden="true">
                           <span className="agent-number">{stageIcons[stage.id]}</span>
@@ -468,7 +587,7 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
                       </form> : <>
                         <div className="agent-detail-heading">
                           <div><p className="eyebrow">Как работает</p><p>{stage.description || editableConfig.description || stage.role}</p></div>
-                          <button className="ghost-button agent-edit-button" type="button" onClick={() => beginAgentEdit(editableConfig)}><Pencil size={15} />Редактировать</button>
+                          <button className="ghost-button agent-edit-button" type="button" disabled={!agentConfigs.some((item) => item.id === stage.id)} onClick={() => beginAgentEdit(editableConfig)}><Pencil size={15} />Редактировать</button>
                         </div>
                         {agentConfigNotice ? <p className="agent-config-notice">{agentConfigNotice}</p> : null}
                         <dl className="agent-details-list">
@@ -503,25 +622,35 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
                   );
                 })}
               </div>
-              {run?.status === "failed" ? <button type="button" className="ghost-button" onClick={retry}><RefreshCw size={16} />Повторить упавший этап</button> : null}
+              {["failed", "interrupted"].includes(run?.status) ? <button type="button" className="ghost-button" disabled={retrying || sending} onClick={retry}><RefreshCw size={16} />{retrying ? "Возобновляю…" : "Возобновить с незавершённого этапа"}</button> : null}
             </aside>
           </div>
 
+          {trendReport?.status === "completed" ? <section className="studio-trend-context">
+            <div><p className="eyebrow">Контекст Радара AI-возможностей</p><strong>{trendReport.topic}</strong><span>{trendReport.opportunity?.revenueModel || "Модель дохода уточняется"} · {trendReport.sources?.length || 0} источников</span></div>
+            <button type="button" className="ghost-button" onClick={() => onNavigateTrendRadar?.()}>Открыть радар</button>
+          </section> : null}
           <section className="panel candidates-panel">
             <div className="panel-header"><div><p className="eyebrow">Финальный результат</p><h2>Выберите вариант для черновика</h2></div></div>
             {run?.finalRecommendation ? <p className="chief-summary">{run.finalRecommendation}</p> : null}
             <div className="candidate-grid">
-              {run?.candidates?.map((candidate, index) => (
+              {run?.candidates?.map((candidate, index) => {
+                const savedId = savedDrafts[`${run.id}:${candidate.id}`];
+                return (
                 <article className="candidate" key={candidate.id}>
                   <span>Вариант {index + 1} · оценка {candidate.score}</span>
                   <p>{candidate.text}</p>
                   {candidate.rationale ? <small>{candidate.rationale}</small> : null}
                   {candidate.warnings?.length ? <small className="agent-error">{candidate.warnings.join(" ")}</small> : null}
-                  <button className="primary-button" type="button" disabled={creatingDraft === candidate.id || run?.status !== "completed"} onClick={() => createDraft(candidate.id)}>
+                  {savedId ? <p className="draft-saved" role="status">Черновик сохранён. <a href="/#queue" onClick={(event) => {
+                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    onDraftCreated?.(savedId);
+                  }}>В очередь</a></p> : <button className="primary-button" type="button" disabled={Boolean(creatingDraft) || run?.status !== "completed"} onClick={() => createDraft(candidate.id)}>
                     {creatingDraft === candidate.id ? "Создаю…" : "Создать черновик"}
-                  </button>
+                  </button>}
                 </article>
-              ))}
+              ); })}
               {!run?.candidates?.length ? <div className="empty-state">После работы Ghostwriter и Chief Agent здесь появятся варианты.</div> : null}
             </div>
           </section>
