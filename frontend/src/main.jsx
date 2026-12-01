@@ -11,6 +11,7 @@ import {
   skipQueueItem, startDryRun, startPublish, startXLogin, updateQueueItem
 } from "./api/client";
 import AiStudio from "./components/AiStudio";
+import { ThemeProvider, ThemeToggle } from "./components/ThemeProvider";
 import TrendRadar from "./components/TrendRadar";
 import { Badge, Brand, Button, dateTime, Dialog, EmptyState, Loading, Notice, PageHeader, PanelHeader, SignalArtwork, statusLabel } from "./components/ui";
 import "@fontsource-variable/manrope";
@@ -99,6 +100,7 @@ function Workspace({ route, navigate, health, user, onLogout, children }) {
           <Badge tone={health?.status === "ok" ? "positive" : health === null ? "neutral" : "warning"}>
             {health?.status === "ok" ? "Бэкенд доступен" : health === null ? "Проверка бэкенда" : "Бэкенд недоступен"}
           </Badge>
+          <ThemeToggle />
           <button type="button" className="button button-icon mobile-logout" onClick={onLogout} aria-label="Выйти"><LogOut size={18} aria-hidden="true" /></button>
         </div>
       </header>
@@ -450,7 +452,8 @@ function Dashboard({ user, onLogout }) {
 function LoginLayout({ title, description, children }) {
   return <main className="login-page">
     <div className="login-cover"><Brand /><SignalArtwork /><p>Рабочее пространство<br />для публикаций в X</p></div>
-    <section className="login-card" aria-labelledby="login-title"><div className="login-brand"><Brand /></div>
+    <section className="login-card" aria-labelledby="login-title">
+      <div className="login-controls"><div className="login-brand"><Brand /></div><ThemeToggle /></div>
       <h1 id="login-title">{title}</h1>{description ? <p>{description}</p> : null}{children}
     </section>
   </main>;
@@ -518,4 +521,4 @@ function App() {
 
 const root = globalThis.__xStealthRoot || createRoot(document.getElementById("root"));
 globalThis.__xStealthRoot = root;
-root.render(<App />);
+root.render(<ThemeProvider><App /></ThemeProvider>);
