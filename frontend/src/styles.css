@@ -1043,7 +1043,7 @@ th {
 }
 
 .studio-product-select {
-  display: flex;
+  display: grid;
   align-items: center;
   gap: 10px;
   color: #0f3c52;
