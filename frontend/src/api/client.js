@@ -35,7 +35,7 @@ async function request(path, options = {}) {
       unauthorizedHandler?.();
       throw new AuthenticationError(message, apiError.code);
     }
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: response.status });
   }
 
   return payload;

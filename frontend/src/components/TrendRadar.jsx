@@ -1,159 +1,179 @@
-import React, { useEffect, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CalendarDays, CircleAlert, RadioTower, RefreshCw, Sparkles } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUpRight, BookOpen, ChevronDown, Globe2, Radar, RefreshCw, Search, Target } from "lucide-react";
 import { getLatestTrendReport, getTrendReports, runTrendRadar } from "../api/client";
+import { Badge, Button, EmptyState, Loading, Notice, PageHeader, PanelHeader, SignalArtwork } from "./ui";
+
+const platforms = { reddit: "Reddit", x: "X", web: "Веб" };
+const confidence = { high: ["Высокая", "positive"], medium: ["Средняя", "accent"], low: ["Низкая", "warning"] };
 
 function reportDate(value) {
-  if (!value) return "—";
-  return new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "long", year: "numeric" }).format(new Date(`${value}T12:00:00`));
+  if (!value) return "Дата неизвестна";
+  const date = new Date(value.length === 10 ? value + "T12:00:00" : value);
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", year: "numeric" }).format(date) : "Дата неизвестна";
 }
 
-function confidenceLabel(value) {
-  return { high: "Высокая", medium: "Средняя", low: "Низкая" }[value] || "Низкая";
+function sourceUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? url.href : null;
+  } catch { return null; }
 }
 
-function sourceLabel(platform) {
-  return { reddit: "Reddit", x: "X", web: "Веб" }[platform] || "Источник";
+function Sources({ sources }) {
+  if (!sources.length) return <p className="quiet-text">Подтверждённых источников пока нет.</p>;
+  return <ul className="source-list">{sources.map((source, index) => {
+    const href = sourceUrl(source.url);
+    return <li key={`${source.url}:${index}`}>
+      <span className="source-platform">{platforms[source.platform] || "Источник"}</span>
+      {href ? <a href={href} target="_blank" rel="noreferrer"><strong>{source.title || new URL(href).hostname}</strong><ArrowUpRight size={17} aria-hidden="true" /></a>
+        : <strong>{source.title || "Источник"}</strong>}
+      {source.summary ? <p>{source.summary}</p> : null}
+    </li>;
+  })}</ul>;
 }
+
+function Report({ report, archived, onLatest }) {
+  const [level, tone] = confidence[report.confidence] || confidence.low;
+  const sources = report.sources || [];
+  const signals = [...(report.precursors || []), ...(report.whyItRose || [])];
+  const opportunity = report.opportunity || {};
+  return <div className="report-content">
+    <div className="report-grid">
+      <article className="panel report-summary">
+        <div className="report-meta" aria-label="Актуальность отчёта"><span>{reportDate(report.reportDate)}</span>
+          {report.windowHours ? <span>Окно {report.windowHours} ч</span> : null}
+          {archived ? <Badge>Архив</Badge> : null}
+        </div>
+        <h2>{report.topic || "Тема пока не подтверждена"}</h2>
+        {report.summary ? <p>{report.summary}</p> : null}
+        {report.focusQuery ? <p className="quiet-text">Запрос — {report.focusQuery}</p> : null}
+        <div className="report-stats"><div><span>Уверенность</span><Badge tone={tone}>{level}</Badge></div>
+          <div><span>Источники</span><strong>{sources.length}</strong></div>
+          <div><span>Выборка X</span><strong>{report.xSignal?.availability === "unavailable" ? "Недоступна" : report.xSignal?.postsCount ?? "—"}</strong></div>
+        </div>
+        {archived ? <Button variant="quiet" onClick={onLatest}>К свежему отчёту</Button> : null}
+      </article>
+      <article className="panel evidence-panel">
+        <PanelHeader title="Ключевые источники"><BookOpen size={20} aria-hidden="true" /></PanelHeader>
+        <Sources sources={sources.slice(0, 3)} />
+        {sources.length > 3 ? <details className="radar-detail"><summary>Все источники <ChevronDown size={16} aria-hidden="true" /></summary><Sources sources={sources.slice(3)} /></details> : null}
+      </article>
+    </div>
+    {report.warnings?.length ? <Notice tone="warning">{report.warnings.join(" ")}</Notice> : null}
+    <article className="panel opportunity-panel">
+      <PanelHeader title="Как проверить гипотезу"><Target size={20} aria-hidden="true" /></PanelHeader>
+      <div className="opportunity-grid">
+        <div><small>Аудитория</small><strong>{opportunity.audience || "Уточняется"}</strong></div>
+        <div><small>Предложение</small><strong>{opportunity.offer || "Уточняется"}</strong></div>
+        <div><small>Модель дохода</small><strong>{opportunity.revenueModel || "Уточняется"}</strong></div>
+      </div>
+      {opportunity.validationSteps?.length ? <div className="opportunity-extension"><h3>Шаги проверки</h3><ol>{opportunity.validationSteps.map((step, index) => <li key={index}>{step}</li>)}</ol></div> : null}
+      {opportunity.risks?.length ? <div className="opportunity-extension"><h3>Риски</h3><ul>{opportunity.risks.map((risk, index) => <li key={index}>{risk}</li>)}</ul></div> : null}
+    </article>
+    {signals.length || report.moodClusters?.length ? <details className="panel radar-detail"><summary>Детали исследования <ChevronDown size={17} aria-hidden="true" /></summary>
+      {signals.length ? <section><h3>Сигналы</h3><ul>{signals.map((signal, index) => <li key={index}>{signal}</li>)}</ul></section> : null}
+      {report.moodClusters?.length ? <section><h3>Темы обсуждений</h3><ul>{report.moodClusters.map((cluster) => <li key={cluster.label}><strong>{cluster.label}</strong> {cluster.description}</li>)}</ul></section> : null}
+    </details> : null}
+  </div>;
+}
+
+const isResult = (value) => ["completed", "insufficient_data"].includes(value?.status);
 
 export default function TrendRadar() {
-  const [latest, setLatest] = useState(null);
-  const [reports, setReports] = useState([]);
+  const [report, setReport] = useState(null);
+  const [archive, setArchive] = useState([]);
+  const [archiveId, setArchiveId] = useState(null);
+  const [attempt, setAttempt] = useState(null);
+  const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
-  const [error, setError] = useState("");
-  const [query, setQuery] = useState("");
+  const [failures, setFailures] = useState({});
+  const lock = useRef(false);
+  const request = useRef(0);
+  const reportRegion = useRef(null);
 
   async function refresh() {
-    setLoading(true);
-    setError("");
-    try {
-      const [current, history] = await Promise.all([getLatestTrendReport(), getTrendReports()]);
-      setLatest(current);
-      setReports(history.items || []);
-    } catch (err) {
-      setError(err.message || "Не удалось загрузить Радар трендов.");
-    } finally {
-      setLoading(false);
+    const id = ++request.current;
+    const [latest, history] = await Promise.allSettled([getLatestTrendReport(), getTrendReports()]);
+    if (id !== request.current) return;
+    if (latest.status === "fulfilled") {
+      if (isResult(latest.value)) setReport(latest.value);
+      setAttempt(latest.value);
     }
+    if (history.status === "fulfilled") {
+      const items = history.value?.items || [];
+      setArchive(items);
+      if (!isResult(latest.value)) setReport((current) => items.find(isResult) || current);
+    }
+    setFailures((previous) => ({ ...previous, report: latest.status === "rejected", archive: history.status === "rejected" }));
+    setLoading(false);
   }
 
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => { void refresh(); return () => { request.current += 1; }; }, []);
+  useEffect(() => {
+    if (attempt?.status !== "running" || running) return undefined;
+    const timer = window.setInterval(refresh, 4000);
+    return () => window.clearInterval(timer);
+  }, [attempt?.status, running]);
 
-  async function runNow(focusQuery = "") {
+  async function run(event) {
+    event.preventDefault();
+    if (lock.current) return;
+    lock.current = true;
     setRunning(true);
-    setError("");
+    setArchiveId(null);
+    setFailures((previous) => ({ ...previous, run: "" }));
     try {
-      const report = await runTrendRadar(focusQuery);
-      setLatest(report);
-      const history = await getTrendReports();
-      setReports(history.items || []);
+      const result = await runTrendRadar(query.trim());
+      if (isResult(result)) setReport(result);
+      setAttempt(result);
+      const history = await getTrendReports().catch(() => null);
+      if (history) setArchive(history.items || []);
+      setFailures((previous) => ({ ...previous, archive: !history }));
     } catch (err) {
-      setError(err.message || "Не удалось запустить Радар трендов.");
+      setFailures((previous) => ({ ...previous, run: err.message || "Попробуйте запустить исследование ещё раз." }));
     } finally {
+      lock.current = false;
       setRunning(false);
     }
   }
 
-  function submitQuery(event) {
-    event.preventDefault();
-    runNow(query);
-  }
-
-  return (
-    <section className="trend-radar-page" aria-label="Радар AI-возможностей">
-      <header className="trend-radar-header">
-        <div>
-          <p className="eyebrow">Ежедневная разведка · 09:00 МСК</p>
-          <h1>Радар AI-возможностей</h1>
-          <p>Ищем подтверждённые модели заработка с ИИ для России и СНГ: кто платит, что предложить и как проверить спрос без рискованных обещаний.</p>
-        </div>
-        <div className="radar-mark" aria-hidden="true"><RadioTower size={31} /></div>
-      </header>
-
-      <div className="trend-radar-actions">
-        <span><CalendarDays size={16} /> Анализ за последние 24 часа</span>
-        <button type="button" className="ghost-button" onClick={() => runNow()} disabled={loading || running}><RefreshCw size={16} className={running ? "spin" : ""} /> {running ? "Радар ищет…" : "Обновить обзор"}</button>
+  const archived = archive.find((item) => item.id === archiveId && isResult(item));
+  const busy = running || attempt?.status === "running";
+  return <>
+    <PageHeader title="Радар" description="Поиск тем и проверка спроса по публичным источникам."
+      actions={<Button icon={RefreshCw} onClick={refresh}>Обновить отчёты</Button>} />
+    <section className="radar-cover">
+      <SignalArtwork />
+      <div className="radar-cover-inner">
+        <span className="cover-icon"><Radar size={24} aria-hidden="true" /></span>
+        <h2>Исследовать тему</h2>
+        <form className="radar-form" onSubmit={run}>
+          <div className="field"><label htmlFor="radar-query">Тема исследования <small>необязательно</small></label>
+            <input id="radar-query" placeholder="Например, AI-ассистенты для риелторов" value={query} maxLength={600}
+              onChange={(event) => setQuery(event.target.value)} disabled={busy} /></div>
+          <Button type="submit" variant="inverse" icon={Search} disabled={busy}>{busy ? "Исследую…" : "Исследовать"}</Button>
+        </form>
       </div>
-
-      <form className="trend-query" onSubmit={submitQuery}>
-        <label htmlFor="trend-query-input"><span>Ваш запрос</span><small>Например: «AI‑ассистенты для риелторов» или «как автоматизировать подбор персонала»</small></label>
-        <input id="trend-query-input" value={query} onChange={(event) => setQuery(event.target.value)} maxLength={600} placeholder="Какую тему или нишу проверить?" disabled={running} />
-        <button type="submit" className="primary-button" disabled={loading || running || !query.trim()}>{running ? "Исследую…" : "Исследовать тему"}</button>
-      </form>
-
-      {error ? <div className="state-banner error"><AlertTriangle size={18} />{error}</div> : null}
-      {loading ? <div className="state-banner">Загружаю сигналы и историю исследований…</div> : null}
-
-      {!loading && latest ? (
-        <>
-          <article className={`trend-lead status-${latest.status}`}>
-            <div className="trend-lead-signal"><span>Возможность дня</span><i aria-hidden="true" /><i aria-hidden="true" /><i aria-hidden="true" /></div>
-            <div className="trend-lead-title">
-              <p>{reportDate(latest.reportDate)}</p>
-              <h2>{latest.topic || "Недостаточно подтверждённых сигналов"}</h2>
-              <p>{latest.summary || "Следующий запланированный обзор соберёт публичные источники и X-сигналы."}</p>
-              {latest.focusQuery ? <small className="focus-query">Запрос: {latest.focusQuery}</small> : null}
-            </div>
-            <div className="trend-confidence">
-              <span>Уверенность</span>
-              <strong>{confidenceLabel(latest.confidence)}</strong>
-              <small>{latest.xSignal?.postsCount || 0} публикаций X · {latest.sources?.length || 0} источников</small>
-            </div>
-          </article>
-
-          <article className="opportunity-card">
-            <div className="opportunity-card-title"><p className="eyebrow">Модель монетизации</p><h2>Как проверить гипотезу</h2></div>
-            <div><span>Кому</span><strong>{latest.opportunity?.audience || "Аудитория пока не подтверждена"}</strong></div>
-            <div><span>Что предложить</span><strong>{latest.opportunity?.offer || "Нужны дополнительные источники"}</strong></div>
-            <div><span>Как зарабатывать</span><strong>{latest.opportunity?.revenueModel || "Модель дохода пока не определена"}</strong></div>
-            <div className="opportunity-steps"><span>Первый тест</span><ol>{(latest.opportunity?.validationSteps || []).map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}{!latest.opportunity?.validationSteps?.length ? <li>Сначала подтвердите проблему и готовность платить у нескольких целевых клиентов.</li> : null}</ol></div>
-            {latest.opportunity?.risks?.length ? <div className="opportunity-risks"><span>Риски</span><p>{latest.opportunity.risks.join(" · ")}</p></div> : null}
-          </article>
-
-          <div className="trend-insight-grid">
-            <article className="trend-insight-card catalysts-card">
-              <p className="eyebrow">Почему ускорился</p>
-              <h2>Цепочка сигналов</h2>
-              <ol>
-                {(latest.precursors || []).concat(latest.whyItRose || []).slice(0, 5).map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}
-                {!latest.precursors?.length && !latest.whyItRose?.length ? <li>Доказательств для объяснения пока недостаточно.</li> : null}
-              </ol>
-            </article>
-            <article className="trend-insight-card mood-card">
-              <p className="eyebrow">Настроение обсуждений</p>
-              <h2>Не статистика населения</h2>
-              <div className="mood-list">
-                {(latest.moodClusters || []).map((cluster) => <div key={cluster.label}><strong>{cluster.label}</strong><span>{cluster.description}</span></div>)}
-                {!latest.moodClusters?.length ? <p>Кластеры обсуждений появятся после достаточного числа источников.</p> : null}
-              </div>
-            </article>
-          </div>
-
-          <article className="source-ledger">
-            <div><p className="eyebrow">Доказательная лента</p><h2>На чём основан вывод</h2></div>
-            <div className="source-list">
-              {(latest.sources || []).map((source) => <a href={source.url} target="_blank" rel="noreferrer" key={source.url}><span className={`source-platform ${source.platform}`}>{sourceLabel(source.platform)}</span><span><strong>{source.title}</strong><small>{source.summary || "Открыть первоисточник"}</small></span><ArrowUpRight size={16} /></a>)}
-              {!latest.sources?.length ? <p>Источники не подтверждены.</p> : null}
-            </div>
-            {latest.warnings?.length ? <div className="trend-warnings"><CircleAlert size={17} />{latest.warnings.join(" ")}</div> : null}
-          </article>
-        </>
-      ) : null}
-
-      {!loading && !latest ? <div className="trend-empty"><Sparkles size={24} /><h2>Первая AI-возможность появится после утреннего запуска</h2><p>Радар сохранит проверяемую гипотезу заработка в этой ленте и передаст её в AI Studio как исследовательский контекст.</p></div> : null}
-
-      <section className="trend-history">
-        <div className="panel-header"><div><p className="eyebrow">Архив наблюдений</p><h2>Таблица AI-возможностей</h2></div></div>
-        <div className="table-scroll">
-          <table>
-            <thead><tr><th>Дата</th><th>Возможность</th><th>Модель дохода</th><th>Почему выросла</th><th>Сигнал X</th><th>Уверенность</th></tr></thead>
-            <tbody>
-              {reports.map((report) => <tr key={report.id}><td>{reportDate(report.reportDate)}</td><td><strong>{report.topic || "Нет подтверждённой возможности"}</strong></td><td>{report.opportunity?.revenueModel || "—"}</td><td>{report.whyItRose?.[0] || report.summary || "—"}</td><td>{report.xSignal?.postsCount || 0} постов</td><td><span className={`trend-confidence-badge ${report.confidence}`}>{confidenceLabel(report.confidence)}</span></td></tr>)}
-              {!reports.length ? <tr><td colSpan="6"><div className="empty-state">История будет собираться после первого запуска cron.</div></td></tr> : null}
-            </tbody>
-          </table>
-        </div>
-      </section>
     </section>
-  );
+    {busy ? <Loading>Исследование в процессе…</Loading> : null}
+    {loading ? <Loading>Загружаю отчёты…</Loading> : null}
+    {failures.run || attempt?.status === "failed" ? <Notice tone="danger">Исследование завершилось с ошибкой. {failures.run || attempt.error || "Попробуйте повторить запуск."}</Notice> : null}
+    {failures.report ? <Notice tone="warning">Последний отчёт временно недоступен. <Button variant="quiet" onClick={refresh}>Повторить</Button></Notice> : null}
+    <div ref={reportRegion} tabIndex={-1} className="report-region">
+      {archived || report ? <Report report={archived || report} archived={Boolean(archived)} onLatest={() => { setArchiveId(null); reportRegion.current?.focus(); }} /> :
+        !loading && !busy && !failures.report ? <div className="panel"><EmptyState icon={Globe2} title="Исследований пока нет">Укажите тему или запустите общий обзор.</EmptyState></div> : null}
+    </div>
+    <section className="panel archive-panel">
+      <PanelHeader title="Архив исследований" />
+      {failures.archive ? <Notice tone="warning">Архив временно недоступен. <Button variant="quiet" onClick={refresh}>Повторить</Button></Notice> : null}
+      {archive.length ? <div className="archive-list">{archive.map((item) => <details key={item.id} className="archive-row">
+        <summary><span>{reportDate(item.reportDate)}</span><strong>{item.topic || item.focusQuery || "Общий обзор"}</strong><Badge status={item.status} /><ChevronDown size={17} aria-hidden="true" /></summary>
+        <div>{item.summary || item.error ? <p>{item.summary || item.error}</p> : null}
+          {isResult(item) ? <Button variant="quiet" icon={ArrowDown} onClick={() => { setArchiveId(item.id); reportRegion.current?.focus(); }}>Читать отчёт</Button> : null}
+        </div>
+      </details>)}</div> : !loading && !failures.archive ? <p className="quiet-text">Сохранённые исследования появятся здесь.</p> : null}
+    </section>
+  </>;
 }

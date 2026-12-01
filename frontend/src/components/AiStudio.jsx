@@ -1,39 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Bot, CheckCircle2, Circle, ExternalLink, LoaderCircle, MessageSquare, Pencil, Plus, RefreshCw, Save, Send, Sparkles, Trash2, XCircle } from "lucide-react";
+import { ArrowDown, ArrowRight, Bot, ChevronDown, ExternalLink, FileText, History, MessageSquare, Pencil, Plus, Radar, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react";
 import {
-  API_BASE_URL,
-  createConversation,
-  createPipelineDraft,
-  deleteConversation,
-  getConversationBySessionNumber,
-  getConversations,
-  getLatestTrendReport,
-  getPipelineAgents,
-  getPipelineRun,
-  retryPipelineRun,
-  sendChatMessage,
-  updatePipelineAgent
+  API_BASE_URL, createConversation, createPipelineDraft, deleteConversation, getConversationBySessionNumber,
+  getConversations, getLatestTrendReport, getPipelineAgents, getPipelineRun, retryPipelineRun,
+  sendChatMessage, updatePipelineAgent
 } from "../api/client";
-
-const stageIcons = {
-  trend_research: "01",
-  strategy: "02",
-  ghostwriter: "03",
-  hook_editor: "04",
-  brand_editor: "05",
-  fact_policy: "06",
-  chief: "07"
-};
-
-const agentProfiles = {
-  trend_research: { tint: "#38a3c8", shade: "#d9f3fb" },
-  strategy: { tint: "#6674d9", shade: "#e6e9ff" },
-  ghostwriter: { tint: "#a36bd8", shade: "#f2e5ff" },
-  hook_editor: { tint: "#ea8a4d", shade: "#fff0e0" },
-  brand_editor: { tint: "#d55d83", shade: "#ffe6ee" },
-  fact_policy: { tint: "#2d9c78", shade: "#dff7ed" },
-  chief: { tint: "#2e607f", shade: "#dcecf5" }
-};
+import { Badge, Button, dateTime, Dialog, EmptyState, Loading, Notice, PageHeader, PanelHeader, statusLabel } from "./ui";
 
 const defaultStages = [
   ["trend_research", "Trend Researcher", "Аналитик трендов", "Проверяет публичный контекст и источники"],
@@ -44,18 +16,6 @@ const defaultStages = [
   ["fact_policy", "Fact & Policy Reviewer", "Проверяющий факты и правила", "Проверяет факты и риски"],
   ["chief", "Chief Agent", "Главный редактор", "Собирает итог и рекомендации"]
 ].map(([id, name, russianName, role], index) => ({ id, name, russianName, role, sequence: index + 1, status: "pending" }));
-
-function StageStatus({ status }) {
-  if (status === "completed") return <CheckCircle2 size={17} aria-label="Готово" />;
-  if (status === "failed") return <XCircle size={17} aria-label="Ошибка" />;
-  if (status === "running") return <LoaderCircle size={17} className="spin" aria-label="Выполняется" />;
-  return <Circle size={17} aria-label="Ожидание" />;
-}
-
-function formatSessionDate(value) {
-  if (!value) return "";
-  return new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
-}
 
 function formatTokens(value) {
   return new Intl.NumberFormat("ru-RU").format(value || 0);
@@ -84,45 +44,55 @@ function sourceDestination(rawUrl) {
 
 function PipelineSource({ artifact }) {
   const destination = sourceDestination(artifact.url);
-  if (!destination) return <p className="source-chip-unavailable">{artifact.title}</p>;
-
-  const label = artifact.title || destination.host;
-  const hint = `Перейти на ${destination.host}: ${destination.href}`;
-  return <a className="source-chip" href={destination.href} target="_blank" rel="noreferrer" title={hint} aria-label={`${label}. ${hint}`}>
-    <ExternalLink size={13} aria-hidden="true" />
-    <span className="source-chip-label">{label}</span>
-    <span className="source-chip-tooltip" aria-hidden="true">
-      <span>Перейти на</span>
-      <strong>{destination.host}</strong>
-      <small>{destination.href}</small>
-    </span>
+  if (!destination) return <span>{artifact.title}</span>;
+  return <a className="source-chip" href={destination.href} target="_blank" rel="noreferrer">
+    {artifact.title || destination.host}<ExternalLink size={14} aria-hidden="true" />
   </a>;
 }
 
-function statusLabel(status) {
-  return { queued: "в очереди", running: "в работе", completed: "завершена", failed: "ошибка", interrupted: "прервана" }[status] || "без запусков";
-}
+const terminal = new Set(["completed", "failed", "interrupted"]);
+const sampleTasks = ["Разбери типичную ошибку в B2B-воронке", "Подготовь мини-гайд по AI-автоматизации", "Предложи идею на основе Радара"];
 
-export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateTrendRadar, onDraftCreated }) {
+export default function AiStudio({ sessionNumber, drafts, onNavigateSession, onNavigateTrendRadar, onDraftCreated }) {
+  const draftKey = sessionNumber ?? "new";
   const [sessions, setSessions] = useState([]);
   const [conversation, setConversation] = useState(null);
-  const [run, setRun] = useState(null);
-  const [text, setText] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [liveRun, setLiveRun] = useState(null);
+  const [selectedRunId, setSelectedRunId] = useState(null);
+  const run = selectedRunId && selectedRunId !== liveRun?.id
+    ? conversation?.runs?.find((item) => item.id === selectedRunId) || liveRun : liveRun;
+  const [text, setText] = useState(() => drafts.current.get(draftKey) || "");
+  const [loading, setLoading] = useState(Boolean(sessionNumber));
   const [sending, setSending] = useState(false);
   const [creatingDraft, setCreatingDraft] = useState("");
-  const [deletingSession, setDeletingSession] = useState("");
+  const [savedDrafts, setSavedDrafts] = useState({});
+  const [deletingSession, setDeletingSession] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [error, setError] = useState("");
+  const [sessionError, setSessionError] = useState(null);
+  const [historyError, setHistoryError] = useState(false);
+  const [configsError, setConfigsError] = useState(false);
   const [trendReport, setTrendReport] = useState(null);
   const [agentConfigs, setAgentConfigs] = useState([]);
-  const [openAgentId, setOpenAgentId] = useState("");
   const [editingAgentId, setEditingAgentId] = useState("");
   const [agentDraft, setAgentDraft] = useState(null);
   const [savingAgent, setSavingAgent] = useState("");
   const [agentConfigError, setAgentConfigError] = useState("");
   const [agentConfigNotice, setAgentConfigNotice] = useState("");
+  const [mobilePanel, setMobilePanel] = useState("");
   const sourceRef = useRef(null);
   const sourceGenerationRef = useRef(0);
+  const mounted = useRef(false);
+  const createdConversation = useRef(null);
+  const submitLock = useRef(false);
+  const draftLock = useRef(false);
+  const taskInput = useRef(null);
+
+  function changeText(value) {
+    drafts.current.set(draftKey, value);
+    setText(value);
+  }
 
   const closeEventSource = useCallback((source = sourceRef.current, invalidate = true) => {
     source?.close();
@@ -131,150 +101,147 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
   }, []);
 
   const refreshSessions = useCallback(async () => {
-    const data = await getConversations();
-    setSessions(data.items || []);
+    try {
+      const data = await getConversations();
+      if (mounted.current) { setSessions(Array.isArray(data?.items) ? data.items : []); setHistoryError(false); }
+    } catch { if (mounted.current) setHistoryError(true); }
   }, []);
 
   const refreshAgentConfigs = useCallback(async () => {
-    const items = await getPipelineAgents();
-    setAgentConfigs(items || []);
+    try {
+      const items = await getPipelineAgents();
+      if (mounted.current) { setAgentConfigs(Array.isArray(items) ? items : []); setConfigsError(false); }
+    } catch { if (mounted.current) setConfigsError(true); }
   }, []);
 
-  const connect = useCallback((runId, conversationNumber = sessionNumber) => {
+  const connect = useCallback((runId) => {
     closeEventSource();
     const generation = sourceGenerationRef.current;
     const source = new EventSource(`${API_BASE_URL}/api/v1/pipeline-runs/${runId}/events`, { withCredentials: true });
     sourceRef.current = source;
-    const isCurrentGeneration = () => sourceGenerationRef.current === generation;
-    const refreshTerminalState = async () => {
-      try {
-        const [sessionsData, latestConversation] = await Promise.all([
-          getConversations(),
-          conversationNumber ? getConversationBySessionNumber(conversationNumber) : Promise.resolve(null)
-        ]);
-        if (!isCurrentGeneration()) return;
-        setSessions(sessionsData.items || []);
-        if (latestConversation) setConversation(latestConversation);
-      } catch {
-        // A replacement stream or unmount must never surface stale state.
-      }
-    };
+    let finished = false;
+    const current = () => mounted.current && sourceGenerationRef.current === generation;
+    function applyRun(next) {
+      if (!current() || finished || next?.id !== runId) return;
+      setLiveRun(next);
+      if (!terminal.has(next.status)) return;
+      finished = true;
+      source.close();
+      getConversationBySessionNumber(sessionNumber).then((data) => {
+        if (current() && data?.sessionNumber === sessionNumber) setConversation(data);
+      }).catch(() => {});
+      void refreshSessions();
+    }
     const update = (event) => {
-      if (!isCurrentGeneration()) return;
-      const payload = JSON.parse(event.data);
-      const next = payload.run || payload;
-      setRun(next);
-      if (["completed", "failed", "interrupted"].includes(next.status)) {
-        closeEventSource(source, false);
-        void refreshTerminalState();
-      }
-    };
-    ["snapshot", "run_started", "stage_started", "stage_completed", "stage_failed", "candidate_ready", "run_completed", "run_queued"].forEach((name) => source.addEventListener(name, update));
-    source.onerror = async () => {
-      if (!isCurrentGeneration()) return;
       try {
-        const next = await getPipelineRun(runId);
-        if (!isCurrentGeneration()) return;
-        setRun(next);
-        if (["completed", "failed", "interrupted"].includes(next.status)) {
-          closeEventSource(source, false);
-          await refreshTerminalState();
-        }
-      } catch {
-        // EventSource reconnects while the backend is available.
-      }
+        const payload = JSON.parse(event.data);
+        applyRun(payload.run || payload);
+      } catch { /* The next valid snapshot will resume updates. */ }
+    };
+    ["snapshot", "run_started", "stage_started", "stage_completed", "stage_failed", "candidate_ready", "run_completed", "run_queued"]
+      .forEach((name) => source.addEventListener(name, update));
+    source.onerror = () => {
+      if (current() && !finished) getPipelineRun(runId).then((next) => {
+        if (terminal.has(next?.status)) applyRun(next);
+      }).catch(() => {});
     };
   }, [closeEventSource, refreshSessions, sessionNumber]);
 
-  const loadSession = useCallback(async (number) => {
-    const data = await getConversationBySessionNumber(number);
-    setConversation(data);
-    const latestRun = data.runs?.[0] || null;
-    setRun(latestRun);
-    if (latestRun && !["completed", "failed", "interrupted"].includes(latestRun.status)) connect(latestRun.id, data.sessionNumber);
-    return data;
-  }, [connect]);
-
-  useEffect(() => {
-    let cancelled = false;
-    closeEventSource();
+  const loadSession = useCallback(async () => {
+    if (!sessionNumber) return;
     setLoading(true);
-    setError("");
-    setConversation(null);
-    setRun(null);
-
-    async function initialise() {
-      try {
-        await Promise.all([refreshSessions(), refreshAgentConfigs()]);
-        if (sessionNumber) await loadSession(sessionNumber);
-      } catch (err) {
-        if (!cancelled) setError(err.message);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
+    setSessionError(null);
+    try {
+      const data = await getConversationBySessionNumber(sessionNumber);
+      if (!mounted.current) return;
+      if (data?.sessionNumber !== sessionNumber) throw new Error("Сервер вернул другую сессию.");
+      setConversation(data);
+      const latest = data.runs?.[0] || null;
+      setLiveRun(latest);
+      if (latest && !terminal.has(latest.status)) connect(latest.id);
+    } catch (err) {
+      if (mounted.current) setSessionError(err);
+    } finally {
+      if (mounted.current) setLoading(false);
     }
-
-    initialise();
-    return () => {
-      cancelled = true;
-      closeEventSource();
-    };
-  }, [closeEventSource, sessionNumber, loadSession, refreshAgentConfigs, refreshSessions]);
+  }, [connect, sessionNumber]);
 
   useEffect(() => {
-    getLatestTrendReport().then(setTrendReport).catch(() => setTrendReport(null));
-  }, []);
+    mounted.current = true;
+    void loadSession();
+    void refreshSessions();
+    void refreshAgentConfigs();
+    getLatestTrendReport().then((value) => {
+      if (mounted.current) setTrendReport(value);
+    }).catch(() => {});
+    return () => { mounted.current = false; closeEventSource(); };
+  }, [closeEventSource, loadSession, refreshSessions, refreshAgentConfigs]);
 
   async function submit(event) {
     event.preventDefault();
-    if (!text.trim() || sending) return;
+    if (!text.trim() || submitLock.current || (sessionNumber && !conversation)) return;
+    submitLock.current = true;
     setSending(true);
     setError("");
     try {
-      let activeConversation = conversation;
-      if (!activeConversation) {
-        const created = await createConversation();
-        activeConversation = { id: created.id, sessionNumber: created.sessionNumber, messages: [], runs: [] };
-        setConversation(activeConversation);
-        onNavigateSession?.(created.sessionNumber);
-      }
+      const activeConversation = conversation || createdConversation.current || await createConversation();
+      if (!mounted.current) return;
+      if (!sessionNumber) createdConversation.current = activeConversation;
       const response = await sendChatMessage(activeConversation.id, text.trim());
+      drafts.current.delete(draftKey);
+      if (!mounted.current) return;
       setText("");
-      const next = await getPipelineRun(response.pipelineRunId);
-      setRun(next);
-      await loadSession(activeConversation.sessionNumber);
-      await refreshSessions();
-      connect(response.pipelineRunId, activeConversation.sessionNumber);
+      if (!sessionNumber) {
+        onNavigateSession(activeConversation.sessionNumber);
+        return;
+      }
+      setSelectedRunId(null);
+      connect(response.pipelineRunId);
+      getConversationBySessionNumber(sessionNumber).then((data) => {
+        if (mounted.current && data?.sessionNumber === sessionNumber) setConversation(data);
+      }).catch(() => {});
+      void refreshSessions();
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
     } finally {
-      setSending(false);
+      submitLock.current = false;
+      if (mounted.current) setSending(false);
     }
   }
 
   async function retry() {
-    if (!run) return;
+    if (!run || submitLock.current) return;
+    submitLock.current = true;
+    setSending(true);
     setError("");
     try {
       const next = await retryPipelineRun(run.id);
-      setRun(next);
-      connect(next.id, conversation?.sessionNumber);
+      if (!mounted.current) return;
+      setSelectedRunId(null);
+      setLiveRun(next);
+      connect(next.id);
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
+    } finally {
+      submitLock.current = false;
+      if (mounted.current) setSending(false);
     }
   }
 
   async function createDraft(candidateId) {
-    if (!run) return;
-    setCreatingDraft(candidateId);
+    if (!run || draftLock.current) return;
+    const key = `${run.id}:${candidateId}`;
+    draftLock.current = true;
+    setCreatingDraft(key);
     setError("");
     try {
       const created = await createPipelineDraft(run.id, candidateId);
-      onDraftCreated?.(created.id);
+      if (mounted.current) setSavedDrafts((drafts) => ({ ...drafts, [key]: created.id }));
     } catch (err) {
-      setError(err.message);
+      if (mounted.current) setError(err.message);
     } finally {
-      setCreatingDraft("");
+      draftLock.current = false;
+      if (mounted.current) setCreatingDraft("");
     }
   }
 
@@ -319,214 +286,161 @@ export default function AiStudio({ sessionNumber, onNavigateSession, onNavigateT
     }
   }
 
-  function selectRun(runId) {
-    const selected = conversation?.runs?.find((item) => item.id === runId);
-    if (!selected) return;
-    setRun(selected);
-    if (!["completed", "failed", "interrupted"].includes(selected.status)) connect(selected.id);
-  }
-
-  async function removeSession(session) {
-    const confirmed = window.confirm(`Удалить сессию №${session.sessionNumber}? Восстановить её будет нельзя.`);
-    if (!confirmed) return;
-
-    setDeletingSession(session.id);
-    setError("");
+  async function removeSession() {
+    if (!deletingSession || deleting) return;
+    setDeleting(true);
+    setDeleteError("");
     try {
-      if (session.sessionNumber === sessionNumber) closeEventSource();
-      await deleteConversation(session.id);
-      await refreshSessions();
-      if (session.sessionNumber === sessionNumber) {
-        setConversation(null);
-        setRun(null);
-        onNavigateSession?.(null);
-      }
+      await deleteConversation(deletingSession.id);
+      drafts.current.delete(deletingSession.sessionNumber);
+      setDeletingSession(null);
+      if (deletingSession.sessionNumber === sessionNumber) onNavigateSession(null);
+      else await refreshSessions();
     } catch (err) {
-      setError(err.message);
+      setDeleteError(err.message);
     } finally {
-      setDeletingSession("");
+      setDeleting(false);
     }
   }
 
-  return (
-    <section className="ai-studio" aria-label="AI Studio">
-      <header className="studio-header">
-        <div>
-          <p className="eyebrow">AI Studio</p>
-          <h1>{conversation ? `Сессия №${conversation.sessionNumber}` : "Новая сессия"}</h1>
-          <p>Исследование, редактура и проверка создают черновик. Публикация всегда остаётся отдельным ручным шагом.</p>
-        </div>
-        <Sparkles size={28} aria-hidden="true" />
-      </header>
+  const stages = run?.stages?.length ? run.stages : agentConfigs.length ? agentConfigs : defaultStages;
+  const completed = stages.filter((stage) => stage.status === "completed").length;
+  const activeStage = stages.find((stage) => stage.status === "running");
+  const togglePanel = (name) => setMobilePanel((current) => current === name ? "" : name);
 
-      {error ? <div className="state-banner error"><XCircle size={18} />{error}</div> : null}
+  return <>
+    <PageHeader title="AI Studio" description="От задачи до черновика для X."
+      actions={sessionNumber ? <Button icon={Plus} onClick={() => onNavigateSession(null)}>Новая сессия</Button> : null} />
+    {error ? <Notice tone="danger">{error}</Notice> : null}
+    <div className="studio-switches">
+      <Button icon={History} aria-expanded={mobilePanel === "history"} aria-controls="studio-history" onClick={() => togglePanel("history")}>История</Button>
+      <Button icon={Bot} aria-expanded={mobilePanel === "pipeline"} aria-controls="studio-pipeline" onClick={() => togglePanel("pipeline")}>Этапы {run ? `· ${completed}/${stages.length}` : ""}</Button>
+    </div>
+    <div className="studio-workspace" data-open={mobilePanel}>
+      <aside className="panel session-history" id="studio-history" aria-label="История сессий">
+        <PanelHeader title="Сессии"><button className="button button-icon" type="button" aria-label="Новая сессия" onClick={() => { onNavigateSession(null); taskInput.current?.focus(); }}><Plus size={19} aria-hidden="true" /></button></PanelHeader>
+        {historyError ? <Notice tone="warning">История недоступна. <Button variant="quiet" onClick={refreshSessions}>Повторить</Button></Notice> : null}
+        {sessions.length ? <ul className="session-list">
+          {sessions.map((session) => <li className={session.sessionNumber === sessionNumber ? "current" : ""} key={session.id}>
+            <button type="button" className="session-select" aria-current={session.sessionNumber === sessionNumber ? "page" : undefined}
+              onClick={() => { onNavigateSession(session.sessionNumber); setMobilePanel(""); }}>
+              <MessageSquare size={16} aria-hidden="true" /><span><strong>{session.title}</strong><small>{dateTime(session.updatedAt)}</small></span>
+            </button>
+            <button type="button" className="button button-icon session-delete" aria-label={`Удалить сессию №${session.sessionNumber}`}
+              onClick={() => { setDeleteError(""); setDeletingSession(session); }}><Trash2 size={16} aria-hidden="true" /></button>
+          </li>)}
+        </ul> : !historyError ? <p className="quiet-text">История появится после первой задачи.</p> : null}
+      </aside>
 
-      <div className="studio-workspace">
-        <aside className="panel session-history" aria-label="История сессий">
-          <div className="panel-header">
-            <div><p className="eyebrow">История</p><h2>Сессии</h2></div>
-            <button type="button" className="icon-button" aria-label="Новая сессия" title="Новая сессия" onClick={() => onNavigateSession?.(null)}><Plus size={18} /></button>
-          </div>
-          <button type="button" className="ghost-button session-new-button" onClick={() => onNavigateSession?.(null)}><Plus size={16} />Новая сессия</button>
-          <div className="session-list">
-            {sessions.map((session) => (
-              <div className={`session-card ${session.sessionNumber === sessionNumber ? "active" : ""}`} key={session.sessionNumber}>
-                <button type="button" className="session-card-open" onClick={() => onNavigateSession?.(session.sessionNumber)}>
-                  <span>Сессия №{session.sessionNumber}</span>
-                  <strong>{session.title}</strong>
-                  <small>{formatSessionDate(session.updatedAt)} · {statusLabel(session.lastRunStatus)}</small>
-                  {session.lastMessagePreview ? <em>{session.lastMessagePreview}</em> : null}
-                </button>
-                <button
-                  type="button"
-                  className="session-delete-button"
-                  aria-label={`Удалить сессию №${session.sessionNumber}`}
-                  title="Удалить сессию"
-                  disabled={deletingSession === session.id}
-                  onClick={() => removeSession(session)}
-                ><Trash2 size={16} /></button>
-              </div>
-            ))}
-            {!sessions.length && !loading ? <div className="empty-state">История появится после первой генерации.</div> : null}
-          </div>
-        </aside>
-
-        <div className="studio-main">
-          {sessionNumber && !conversation && !loading ? <div className="state-banner">Сессия №{sessionNumber} не найдена. Выберите существующую или начните новую.</div> : null}
-          {trendReport?.status === "completed" ? <section className="studio-trend-context">
-            <div><p className="eyebrow">Контекст Радара AI-возможностей</p><strong>{trendReport.topic}</strong><span>{trendReport.opportunity?.revenueModel || "Модель дохода уточняется"} · {trendReport.sources?.length || 0} источников</span></div>
-            <button type="button" className="ghost-button" onClick={() => onNavigateTrendRadar?.()}>Открыть радар</button>
-          </section> : null}
-          <div className="studio-grid">
-            <article className="panel studio-chat">
-              <div className="panel-header"><div><p className="eyebrow">Диалог</p><h2>{conversation?.title || "Задача для главного агента"}</h2></div><MessageSquare size={20} /></div>
-              <div className="chat-history">
-                {conversation?.messages?.map((message) => {
-                  const messageRun = message.role === "user" ? conversation.runs?.find((item) => item.messageId === message.id) : null;
-                  return (
-                    <div className={`chat-message ${message.role}`} key={message.id}>
-                      <strong>{message.role === "user" ? "Вы" : "Chief Agent"}</strong>
-                      <p>{message.content}</p>
-                      {messageRun ? <button type="button" className="chat-run-link" onClick={() => selectRun(messageRun.id)}>Открыть генерацию</button> : null}
-                    </div>
-                  );
-                })}
-                {!conversation?.messages?.length && !loading ? <div className="empty-state">Опишите идею, аудиторию или ссылку на исследование. Первая отправка создаст новую сессию.</div> : null}
-              </div>
-              <form className="chat-compose" onSubmit={submit}>
-                <textarea value={text} onChange={(event) => setText(event.target.value)} maxLength={4000} placeholder="Например: подготовь пост о типичной ошибке в B2B-воронке…" />
-                <button className="primary-button" type="submit" disabled={sending || loading || !text.trim()}>
-                  <Send size={16} /> {sending ? "Запускаю" : conversation ? "Запустить pipeline" : "Создать сессию и запустить"}
-                </button>
-              </form>
-            </article>
-
-            <aside className="panel pipeline-panel">
-              <div className="panel-header"><div><p className="eyebrow">Pipeline</p><h2>Агенты и прогресс</h2></div><Bot size={20} /></div>
-              {conversation?.runs?.length ? <label className="run-picker">Генерация<select value={run?.id || ""} onChange={(event) => selectRun(event.target.value)}>{conversation.runs.map((item) => <option key={item.id} value={item.id}>{formatSessionDate(item.createdAt)} · {statusLabel(item.status)}</option>)}</select></label> : null}
-              <div className="pipeline-progress"><span style={{ width: `${run?.progress || 0}%` }} /></div>
-              <p className="progress-label">{run ? `${run.progress}% · ${statusLabel(run.status)}` : "Ожидание задачи"}</p>
-              {run?.usage?.model ? <section className={`pipeline-cost ${run.usage.pricingAvailable ? "" : "pipeline-cost-unpriced"}`}>
-                <div><p className="eyebrow">Расход генерации</p><strong>{run.usage.pricingAvailable ? formatUsd(run.usage.totalCostUsd) : "Цена не задана"}</strong></div>
-                <span>{formatTokens(run.usage.inputTokens + run.usage.outputTokens)} токенов · {run.usage.webSearchCalls ? `${run.usage.webSearchCalls} поиск` : "без поиска"}</span>
-              </section> : null}
-              <div className="agent-cards">
-                {(run?.stages || (agentConfigs.length ? agentConfigs : defaultStages)).map((stage) => {
-                  const profile = agentProfiles[stage.id] || { tint: "#64748b", shade: "#e7edf4" };
-                  const editableConfig = agentConfigs.find((item) => item.id === stage.id) || stage;
-                  const isEditing = editingAgentId === stage.id && agentDraft?.id === stage.id;
-                  return (
-                    <details className={`agent-card ${stage.status || "pending"}`} key={stage.id} open={openAgentId === stage.id} onToggle={(event) => setOpenAgentId(event.currentTarget.open ? stage.id : "")}>
-                      <summary>
-                        <span className="agent-identity" aria-hidden="true">
-                          <span className="agent-number">{stageIcons[stage.id]}</span>
-                          <span className="agent-avatar" style={{ "--agent-tint": profile.tint, "--agent-shade": profile.shade }}>
-                            <span className="agent-avatar-head" />
-                            <span className="agent-avatar-body" />
-                          </span>
-                        </span>
-                        <span className="agent-copy">
-                          <strong>{stage.name}</strong>
-                          <span className="agent-russian-name">{stage.russianName || "AI-агент"}</span>
-                          <small>{stage.role}</small>
-                        </span>
-                        <span className="agent-status"><StageStatus status={stage.status || "pending"} /></span>
-                      </summary>
-                    <div className="agent-card-body">
-                      {isEditing ? <form className="agent-editor" onSubmit={saveAgentConfig}>
-                        <p className="agent-config-note">Вы редактируете конфигурацию для следующей генерации. Открытый запуск не изменится.</p>
-                        <label>Имя агента<input value={agentDraft.name} maxLength={80} required onChange={(event) => updateAgentDraft("name", event.target.value)} /></label>
-                        <label>Название роли<input value={agentDraft.russianName} maxLength={120} required onChange={(event) => updateAgentDraft("russianName", event.target.value)} /></label>
-                        <label>Краткое назначение<input value={agentDraft.role} maxLength={240} required onChange={(event) => updateAgentDraft("role", event.target.value)} /></label>
-                        <label>Цель<textarea value={agentDraft.description} maxLength={600} required onChange={(event) => updateAgentDraft("description", event.target.value)} /></label>
-                        <label>Рабочая инструкция<textarea value={agentDraft.instructions} maxLength={6000} required onChange={(event) => updateAgentDraft("instructions", event.target.value)} /></label>
-                        {agentConfigError ? <p className="agent-error">{agentConfigError}</p> : null}
-                        <div className="agent-editor-actions">
-                          <button className="primary-button" type="submit" disabled={savingAgent === stage.id}><Save size={15} />{savingAgent === stage.id ? "Сохраняю…" : "Сохранить изменения"}</button>
-                          <button className="ghost-button" type="button" disabled={savingAgent === stage.id} onClick={cancelAgentEdit}>Отменить</button>
-                        </div>
-                      </form> : <>
-                        <div className="agent-detail-heading">
-                          <div><p className="eyebrow">Как работает</p><p>{stage.description || editableConfig.description || stage.role}</p></div>
-                          <button className="ghost-button agent-edit-button" type="button" onClick={() => beginAgentEdit(editableConfig)}><Pencil size={15} />Редактировать</button>
-                        </div>
-                        {agentConfigNotice ? <p className="agent-config-notice">{agentConfigNotice}</p> : null}
-                        <dl className="agent-details-list">
-                          <div><dt>Позиция</dt><dd>{stage.sequence || editableConfig.sequence || "—"} из 7</dd></div>
-                          <div><dt>Получает</dt><dd>Задачу оператора и результаты предыдущих этапов{stage.id === "trend_research" ? "; также свежий контекст радара" : ""}.</dd></div>
-                          <div><dt>Инструменты</dt><dd>{stage.usesWebSearch ? "Поиск по публичным источникам" : "Только переданный контекст"}</dd></div>
-                          <div><dt>Защита</dt><dd>Серверные правила и формат ответа неизменяемы.</dd></div>
-                        </dl>
-                        <section className="agent-instructions"><p className="eyebrow">Рабочая инструкция</p><pre>{stage.instructions || "Для этого исторического запуска инструкция не была сохранена."}</pre></section>
-                        {stage.usage?.model ? <section className="agent-usage">
-                          <div className="agent-usage-heading"><p className="eyebrow">Расход этапа</p><strong>{stage.usage.pricingAvailable ? formatUsd(stage.usage.totalCostUsd) : "Цена не задана"}</strong></div>
-                          <dl>
-                            <div><dt>Модель</dt><dd>{stage.usage.model}</dd></div>
-                            <div><dt>Вход</dt><dd>{formatTokens(stage.usage.inputTokens)} токенов</dd></div>
-                            <div><dt>Выход</dt><dd>{formatTokens(stage.usage.outputTokens)} токенов</dd></div>
-                            {stage.usage.cachedInputTokens ? <div><dt>Из кэша</dt><dd>{formatTokens(stage.usage.cachedInputTokens)} токенов</dd></div> : null}
-                            {stage.usage.reasoningTokens ? <div><dt>Рассуждения</dt><dd>{formatTokens(stage.usage.reasoningTokens)} токенов</dd></div> : null}
-                            {stage.usage.webSearchCalls ? <div><dt>Web search</dt><dd>{stage.usage.webSearchCalls} запрос{stage.usage.webSearchCalls === 1 ? "" : "а"}</dd></div> : null}
-                          </dl>
-                          {!stage.usage.pricingAvailable ? <p className="agent-warning">Токены сохранены, но тариф для этой модели пока не настроен.</p> : null}
-                        </section> : null}
-                        {stage.summary ? <section className="agent-runtime"><p className="eyebrow">Результат этапа</p><p>{stage.summary}</p></section> : null}
-                        {Object.keys(stage.output || {}).length ? <section className="agent-runtime"><p className="eyebrow">Структурированный результат</p><pre>{JSON.stringify(stage.output, null, 2)}</pre></section> : null}
-                        {stage.warnings?.length ? <p className="agent-warning">{stage.warnings.join(" ")}</p> : null}
-                        {stage.error ? <p className="agent-error">{stage.error}</p> : null}
-                        {stage.artifacts?.length ? <section className="agent-sources" aria-label="Источники этапа">
-                          {stage.artifacts.map((artifact, index) => <PipelineSource artifact={artifact} key={`${artifact.url || artifact.title}-${index}`} />)}
-                        </section> : null}
-                      </>}
-                    </div>
-                    </details>
-                  );
-                })}
-              </div>
-              {run?.status === "failed" ? <button type="button" className="ghost-button" onClick={retry}><RefreshCw size={16} />Повторить упавший этап</button> : null}
-            </aside>
-          </div>
-
-          <section className="panel candidates-panel">
-            <div className="panel-header"><div><p className="eyebrow">Финальный результат</p><h2>Выберите вариант для черновика</h2></div></div>
-            {run?.finalRecommendation ? <p className="chief-summary">{run.finalRecommendation}</p> : null}
-            <div className="candidate-grid">
-              {run?.candidates?.map((candidate, index) => (
-                <article className="candidate" key={candidate.id}>
-                  <span>Вариант {index + 1} · оценка {candidate.score}</span>
-                  <p>{candidate.text}</p>
-                  {candidate.rationale ? <small>{candidate.rationale}</small> : null}
-                  {candidate.warnings?.length ? <small className="agent-error">{candidate.warnings.join(" ")}</small> : null}
-                  <button className="primary-button" type="button" disabled={creatingDraft === candidate.id || run?.status !== "completed"} onClick={() => createDraft(candidate.id)}>
-                    {creatingDraft === candidate.id ? "Создаю…" : "Создать черновик"}
-                  </button>
-                </article>
-              ))}
-              {!run?.candidates?.length ? <div className="empty-state">После работы Ghostwriter и Chief Agent здесь появятся варианты.</div> : null}
+      <div className="studio-main">
+        <section className="panel studio-chat">
+          <PanelHeader title={sessionNumber ? conversation?.title || `Сессия №${sessionNumber}` : "Новая задача"}
+            description={sessionNumber && conversation ? `Сессия №${sessionNumber}` : undefined}>
+            <span className="icon-tile tile-accent"><Sparkles size={19} aria-hidden="true" /></span>
+          </PanelHeader>
+          {loading ? <Loading>Загружаю сессию…</Loading> : null}
+          {sessionError ? <Notice tone="danger">{sessionError.status === 404 ? "Сессия не найдена." : <>Сессия временно недоступна. <Button variant="quiet" onClick={loadSession}>Повторить</Button></>}</Notice> : null}
+          {!loading && !sessionError ? <form className="chat-compose" onSubmit={submit}>
+            <div className="field"><label htmlFor="studio-task">Задача для Studio</label>
+              <textarea ref={taskInput} id="studio-task" rows={4} maxLength={4000} value={text} disabled={sending}
+                onChange={(event) => changeText(event.target.value)} placeholder="Опишите тему, аудиторию и цель поста" /></div>
+            <div className="compose-footer"><small>{text.length} / 4 000</small>
+              <Button type="submit" variant="primary" icon={Send} disabled={sending || !text.trim()}>{sending ? "Запускаю…" : "Запустить генерацию"}</Button>
             </div>
-          </section>
-        </div>
+          </form> : null}
+          {!sessionNumber && !text && !sending ? <div className="studio-examples">
+            <span>Начать с идеи</span>{sampleTasks.map((task) => <Button key={task} variant="quiet" icon={ArrowRight} onClick={() => { changeText(task); taskInput.current?.focus(); }}>{task}</Button>)}
+          </div> : null}
+          {conversation?.messages?.length ? <div className="chat-history" aria-label="Переписка">
+            {conversation.messages.map((message) => {
+              const messageRun = message.role === "user" ? conversation.runs?.find((item) => item.messageId === message.id) : null;
+              return <article className={`chat-message ${message.role}`} key={message.id}><strong>{message.role === "user" ? "Вы" : "AI Studio"}</strong>
+                <p>{message.content}</p>
+                {messageRun ? <Button variant="quiet" icon={ArrowDown} onClick={() => setSelectedRunId(messageRun.id)}>Открыть результат</Button> : null}
+              </article>;
+            })}
+          </div> : null}
+        </section>
+
+        {run ? <section className="panel candidates-panel">
+          <PanelHeader title="Варианты поста"><Badge status={run.status} /></PanelHeader>
+          {run.finalRecommendation ? <p className="chief-summary">{run.finalRecommendation}</p> : null}
+          {run.candidates?.length ? <div className="candidate-grid">
+            {run.candidates.map((candidate, index) => {
+              const key = `${run.id}:${candidate.id}`;
+              return <article className="candidate" key={candidate.id}>
+                <div><strong>Вариант {index + 1}</strong>{Number.isFinite(candidate.score) ? <small>{candidate.score} / 100</small> : null}</div>
+                <p>{candidate.text}</p>{candidate.rationale ? <small>{candidate.rationale}</small> : null}
+                {candidate.warnings?.length ? <Notice tone="warning">{candidate.warnings.join(" ")}</Notice> : null}
+                {savedDrafts[key] ? <Button icon={ArrowRight} onClick={() => onDraftCreated(savedDrafts[key])}>В очередь</Button> :
+                  <Button variant="primary" icon={FileText} disabled={Boolean(creatingDraft) || run.status !== "completed"} onClick={() => createDraft(candidate.id)}>
+                    {creatingDraft === key ? "Сохраняю…" : "Сохранить черновик"}
+                  </Button>}
+              </article>;
+            })}
+          </div> : <EmptyState icon={FileText} title="Вариантов пока нет">Результаты появятся по мере генерации.</EmptyState>}
+        </section> : null}
+
+        {trendReport?.status === "completed" ? <section className="panel studio-radar">
+          <span className="icon-tile tile-accent"><Radar size={20} aria-hidden="true" /></span>
+          <div><small>Из Радара</small><strong>{trendReport.topic}</strong></div>
+          <Button variant="quiet" icon={ArrowRight} onClick={onNavigateTrendRadar}>Открыть</Button>
+        </section> : null}
       </div>
-    </section>
-  );
+
+      <aside className="panel pipeline-panel" id="studio-pipeline" aria-label="Этапы генерации">
+        <PanelHeader title="Этапы"><Bot size={19} aria-hidden="true" /></PanelHeader>
+        {conversation?.runs?.length ? <div className="field run-picker"><label htmlFor="studio-run">Генерация</label>
+          <select id="studio-run" value={run?.id || ""} onChange={(event) => setSelectedRunId(event.target.value)}>
+            {liveRun && !conversation.runs.some((item) => item.id === liveRun.id) ? <option value={liveRun.id}>Текущая генерация</option> : null}
+            {conversation.runs.map((item) => <option key={item.id} value={item.id}>{dateTime(item.createdAt)} · {statusLabel(item.status)}</option>)}
+          </select></div> : null}
+        <div className="pipeline-overview"><strong>{activeStage?.russianName || (run ? statusLabel(run.status) : "Ожидание задачи")}</strong><span>{completed} / {stages.length}</span></div>
+        <progress aria-label="Прогресс генерации" value={completed} max={stages.length} />
+        {run?.usage?.model ? <div className="pipeline-cost"><span>Расход генерации</span><strong>{run.usage.pricingAvailable ? formatUsd(run.usage.totalCostUsd) : "Цена не задана"}</strong>
+          <small>{formatTokens((run.usage.inputTokens || 0) + (run.usage.outputTokens || 0))} токенов</small></div> : null}
+        {configsError ? <Notice tone="warning">Настройки агентов недоступны. <Button variant="quiet" onClick={refreshAgentConfigs}>Повторить</Button></Notice> : null}
+        {agentConfigNotice ? <Notice tone="positive">{agentConfigNotice}</Notice> : null}
+        <div className="agent-cards">
+          {stages.map((stage) => {
+            const editable = agentConfigs.find((item) => item.id === stage.id);
+            return <details className="agent-card" data-status={stage.status || "pending"} key={stage.id}>
+              <summary><span className="stage-marker" aria-hidden="true" /><span><strong>{stage.russianName || stage.name}</strong><small>{statusLabel(stage.status || "pending")}</small></span><ChevronDown size={15} aria-hidden="true" /></summary>
+              <div className="agent-card-body">
+                <p>{stage.description || stage.role}</p>
+                {stage.summary ? <p>{stage.summary}</p> : null}
+                {stage.error ? <Notice tone="danger">{stage.error}</Notice> : null}
+                {stage.warnings?.length ? <Notice tone="warning">{stage.warnings.join(" ")}</Notice> : null}
+                {stage.artifacts?.length ? <div className="agent-sources">{stage.artifacts.map((artifact, index) => <PipelineSource key={index} artifact={artifact} />)}</div> : null}
+                {stage.usage?.model ? <small>{stage.usage.model} · {formatTokens((stage.usage.inputTokens || 0) + (stage.usage.outputTokens || 0))} токенов
+                  {stage.usage.pricingAvailable ? ` · ${formatUsd(stage.usage.totalCostUsd)}` : ""}</small> : null}
+                {stage.instructions ? <details className="agent-technical"><summary>Инструкция</summary><pre>{stage.instructions}</pre></details> : null}
+                {Object.keys(stage.output || {}).length ? <details className="agent-technical"><summary>Структурированный результат</summary><pre>{JSON.stringify(stage.output, null, 2)}</pre></details> : null}
+                {editable ? <Button variant="quiet" icon={Pencil} onClick={() => beginAgentEdit(editable)}>Настроить агента</Button> : null}
+              </div>
+            </details>;
+          })}
+        </div>
+        {run?.status === "failed" ? <Button icon={RefreshCw} disabled={sending} onClick={retry}>Повторить этап</Button> : null}
+      </aside>
+    </div>
+    {deletingSession ? <Dialog title="Удалить сессию" busy={deleting} onClose={() => setDeletingSession(null)}
+      footer={<Button variant="danger" disabled={deleting} onClick={removeSession}>Удалить</Button>}>
+      <p>Сессия №{deletingSession.sessionNumber} и её история будут удалены.</p>
+      {deleteError ? <Notice tone="danger">{deleteError}</Notice> : null}
+    </Dialog> : null}
+    {editingAgentId && agentDraft ? <Dialog title="Настройки агента" busy={Boolean(savingAgent)} onClose={cancelAgentEdit}
+      footer={<Button variant="primary" type="submit" form="agent-settings" disabled={Boolean(savingAgent)}>{savingAgent ? "Сохраняю…" : "Сохранить"}</Button>}>
+      <form className="agent-editor" id="agent-settings" onSubmit={saveAgentConfig}>
+        {[
+          ["name", "Имя агента", 80], ["russianName", "Название роли", 120], ["role", "Краткое назначение", 240],
+          ["description", "Цель", 600], ["instructions", "Рабочая инструкция", 6000]
+        ].map(([key, label, maxLength]) => <div className="field" key={key}><label htmlFor={`agent-${key}`}>{label}</label>
+          {maxLength > 240 ? <textarea id={`agent-${key}`} rows={key === "instructions" ? 5 : 3} value={agentDraft[key] || ""} maxLength={maxLength} required onChange={(event) => updateAgentDraft(key, event.target.value)} /> :
+            <input id={`agent-${key}`} value={agentDraft[key] || ""} maxLength={maxLength} required onChange={(event) => updateAgentDraft(key, event.target.value)} />}
+        </div>)}
+        {agentConfigError ? <Notice tone="danger">{agentConfigError}</Notice> : null}
+      </form>
+    </Dialog> : null}
+  </>;
 }
