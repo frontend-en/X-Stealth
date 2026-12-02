@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -60,6 +62,7 @@ from src.api.schemas import (
     TrendRadarRunRequest,
     UserProfile,
     XAccountResponse,
+    XRadarFeed,
 )
 from src.agent.harness import AgentHarness
 from src.agent.events import AgentEventWriter
@@ -76,6 +79,10 @@ from src.services.run_service import RunService
 from src.services.settings_service import get_public_settings
 from src.services.trend_radar import TrendRadarService
 from src.services.x_oauth import XOAuthConfigurationError, XOAuthError, XOAuthService
+from src.services.x_radar import X_ERRORS, RadarBudgetExhausted, XRadar
+from src.services.x_radar_live import (
+    MAX_WEBHOOK_BYTES, crc_response, poll_x_radar, store_activity, stream_x_radar, webhook_signature_valid,
+)
 
 
 def _cors_origins() -> list[str]:
@@ -105,9 +112,21 @@ def _application_store(application: FastAPI, settings: Settings) -> PostgresStor
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Finish ownership migration before the ASGI server accepts requests."""
-    _application_store(application, load_settings())
-    yield
+    settings = load_settings()
+    store = _application_store(application, settings)
+    tasks: list[asyncio.Task] = []
+    if settings.x_bearer_token and settings.x_radar_daily_budget_usd > 0:
+        radar = XRadar(settings, store)
+        if settings.x_radar_poll_enabled:
+            tasks.append(asyncio.create_task(poll_x_radar(radar)))
+        if settings.x_radar_stream_enabled:
+            tasks.append(asyncio.create_task(stream_x_radar(radar)))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="X Stealth AutoPoster API", version="0.1.0", lifespan=lifespan)
@@ -121,10 +140,11 @@ async def queue_transition_error(_: Request, exc: QueueTransitionError) -> JSONR
 
 AUTH_COOKIE_NAME = "x_autoposter_session"
 PASSWORD_GATE_COOKIE_NAME = "x_autoposter_gate"
+X_ACTIVITY_PATH = "/api/v1/trend-radar/x/activity"
 app.state.dashboard_auth = DashboardAuth()
 app.state.pipeline_orchestrators_lock = Lock()
 app.state.trend_radar_services_lock = Lock()
-PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session", "/api/v1/auth/x/callback"})
+PUBLIC_API_PATHS = frozenset({"/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/session", "/api/v1/auth/x/callback", X_ACTIVITY_PATH})
 PASSWORD_GATED_API_PATHS = frozenset({"/api/v1/auth/logout", "/api/v1/auth/x/login"})
 
 app.add_middleware(
@@ -308,6 +328,82 @@ def get_trend_radar_service(
 @app.get("/api/v1/health", response_model=HealthResponse)
 def health(_: Annotated[PostgresStore, Depends(get_store)]) -> HealthResponse:
     return HealthResponse(status="ok", version=app.version, time=datetime.now(timezone.utc))
+
+
+def get_x_radar(
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[PostgresStore, Depends(get_store)],
+) -> XRadar:
+    return XRadar(settings, store)
+
+
+@app.get("/api/v1/trend-radar/x", response_model=XRadarFeed)
+def x_radar_feed(radar: Annotated[XRadar, Depends(get_x_radar)]) -> XRadarFeed:
+    return radar.read_feed()
+
+
+@app.post("/api/v1/trend-radar/x/refresh", response_model=XRadarFeed)
+def refresh_x_radar(radar: Annotated[XRadar, Depends(get_x_radar)]) -> XRadarFeed:
+    return radar.refresh()
+
+
+@app.post("/api/v1/trend-radar/x/locations")
+def x_radar_locations(radar: Annotated[XRadar, Depends(get_x_radar)]) -> dict:
+    if not radar.settings.x_bearer_token:
+        raise api_error(503, "X_RADAR_UNAVAILABLE", "Токен X API не настроен.")
+    try:
+        return radar.locations()
+    except RadarBudgetExhausted as exc:
+        raise api_error(429, "X_RADAR_BUDGET", "Дневной бюджет запросов X исчерпан.") from exc
+    except X_ERRORS as exc:
+        raise api_error(502, "X_RADAR_LOCATIONS", "Список локаций X временно недоступен.") from exc
+
+
+def _x_webhook_secret_and_signature(request: Request, settings: Settings) -> tuple[str, str]:
+    if not settings.x_radar_webhook_secret:
+        raise api_error(404, "X_ACTIVITY_DISABLED", "X Activity webhook is disabled.")
+    header = "X-Twitter-Webhooks-Signature" if settings.x_radar_webhook_oauth1 else "X-Twitter-Webhooks-Signature-OAuth2"
+    signature = request.headers.get(header)
+    if not signature:
+        raise api_error(401, "X_ACTIVITY_SIGNATURE", "Missing X webhook signature.")
+    return settings.x_radar_webhook_secret, signature
+
+
+@app.get(X_ACTIVITY_PATH)
+def x_radar_activity_crc(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    crc_token: Annotated[str, Query(max_length=48)],
+    nonce: Annotated[str, Query(max_length=256)],
+) -> dict[str, str]:
+    secret, signature = _x_webhook_secret_and_signature(request, settings)
+    token = crc_response(secret, crc_token, nonce, signature)
+    if token is None:
+        raise api_error(401, "X_ACTIVITY_CRC", "Invalid X webhook challenge.")
+    return {"response_token": token}
+
+
+@app.post(X_ACTIVITY_PATH)
+async def receive_x_radar_activity(
+    request: Request, radar: Annotated[XRadar, Depends(get_x_radar)],
+) -> Response:
+    secret, signature = _x_webhook_secret_and_signature(request, radar.settings)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_WEBHOOK_BYTES:
+            raise api_error(413, "X_ACTIVITY_BODY", "X webhook payload is too large.")
+        body.extend(chunk)
+    raw = bytes(body)
+    if not webhook_signature_valid(secret, raw, signature):
+        raise api_error(401, "X_ACTIVITY_SIGNATURE", "Invalid X webhook signature.")
+    try:
+        event = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise api_error(400, "X_ACTIVITY_BODY", "Invalid X webhook payload.") from exc
+    if not isinstance(event, dict):
+        raise api_error(400, "X_ACTIVITY_BODY", "Invalid X webhook payload.")
+    await asyncio.to_thread(store_activity, radar, event)
+    return Response(status_code=200)
 
 
 @app.get("/api/v1/trend-radar/latest", response_model=TrendReport | None)

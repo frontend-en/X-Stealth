@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import psycopg
@@ -40,6 +40,22 @@ class PostgresMigrationIntegrationTests(unittest.TestCase):
     def tearDown(self) -> None:
         with psycopg.connect(POSTGRES_DSN, autocommit=True) as connection:
             connection.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
+
+    def test_x_radar_budget_leases_and_event_replays(self) -> None:
+        store = PostgresStore(self.dsn)
+        store.bootstrap()
+        now = datetime.now(timezone.utc)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            reservations = list(pool.map(lambda _: store.reserve_x_radar_budget(now.date(), 5, 50), range(20)))
+        self.assertEqual(sum(reservations), 10)
+        self.assertEqual(store.x_radar_reserved_budget(now.date()), 50)
+        self.assertTrue(store.claim_x_radar_lease("refresh", timedelta(minutes=5)))
+        self.assertFalse(store.claim_x_radar_lease("refresh", timedelta(minutes=5)))
+        event = ("event:activity:123", now, {"title": "Original"})
+        store.save_x_radar_signals([event], immutable=True)
+        store.save_x_radar_signals([(event[0], now, {"title": "Replay"})], immutable=True)
+        rows = store.list_x_radar_signals("event:activity:", now - timedelta(minutes=1), 5)
+        self.assertEqual(rows, [{"title": "Original"}])
 
     def test_ownerless_database_rolls_back_the_entire_bootstrap(self) -> None:
         self._seed_legacy_rows()

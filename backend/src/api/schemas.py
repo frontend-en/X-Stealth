@@ -349,6 +349,43 @@ class TrendXSignal(BaseModel):
     engagement: int = Field(default=0, ge=0)
     query: str = ""
     availability: Literal["available", "unavailable"] | None = None
+    countMode: Literal["total", "sample"] = "sample"
+    recentPosts: int | None = None
+    previousPosts: int | None = None
+
+
+class XRadarSignal(BaseModel):
+    id: str
+    source: Literal["news", "trends", "watch", "search", "stream", "powerstream", "activity_news", "activity_trend"]
+    title: str
+    observedAt: datetime
+    summary: str = ""
+    url: str | None = None
+    postIds: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    woeid: int | None = None
+    postsCount: int | None = None
+    recentPosts: int | None = None
+    previousPosts: int | None = None
+    reactions: int | None = None
+    reactionsPerHour: float | None = None
+    publishedAt: datetime | None = None
+    location: str | None = None
+
+
+class XRadarFeed(BaseModel):
+    enabled: bool = False
+    pollingEnabled: bool = False
+    streamEnabled: bool = False
+    streamMode: Literal["filtered", "powerstream"] = "filtered"
+    activityEnabled: bool = False
+    updatedAt: datetime | None = None
+    budgetMilliUsd: int = 0
+    reservedMilliUsd: int = 0
+    topics: list[XRadarSignal] = Field(default_factory=list)
+    posts: list[XRadarSignal] = Field(default_factory=list)
+    events: list[XRadarSignal] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class TrendOpportunity(BaseModel):

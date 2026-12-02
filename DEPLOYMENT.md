@@ -120,6 +120,44 @@ and continues with remaining tenants if one run fails. Tenant identities come
 only from persisted authenticated users. Keep `DRY_RUN=true`,
 `POSTING_ENABLED=false`, and `HEADLESS=true` on both Render services.
 
+## Native X signals
+
+The **Сигналы X** panel reads a shared cache of public topics and events.
+Users' manual research queries and generated reports stay in their own reports.
+Use the app-only `X_BEARER_TOKEN` on the API and daily cron. Give both processes
+the same `X_RADAR_DAILY_BUDGET_USD`, `X_RADAR_NEWS_ITEM_BUDGET_USD` and watchlist
+settings if you override the defaults. The request reserve lives in PostgreSQL
+and resets at midnight UTC. Tune the news estimate to the console and set an
+account spending limit for vendor-billed reads and inbound webhook delivery.
+[X API pricing](https://docs.x.com/x-api/getting-started/pricing)
+
+Set `X_RADAR_KEYWORDS` to up to five comma-separated phrases, `X_RADAR_WOEIDS` to
+up to five location IDs, and `X_RADAR_LANGUAGE` to the post language. The first
+three phrases also seed News Search. The panel can refresh on demand. Set
+`X_RADAR_POLL_ENABLED=true` to collect on the interval in `X_RADAR_POLL_MINUTES`.
+During a spike the collector halves that interval, with a five-minute minimum.
+
+For continuous posts, use a dedicated X app. At first startup the collector
+creates rules from the configured keywords if the selected stream has no rules.
+To manage custom rules in **Toolbox → Streaming rules**, tag each rule with a
+`trend-radar:` prefix. A rule can be `(ChatGPT OR Claude) lang:ru -is:retweet`.
+Set `X_RADAR_STREAM_ENABLED=true` and choose `X_RADAR_STREAM_MODE=filtered` for
+Filtered Stream or `powerstream` for an app with the Enterprise entitlement.
+On an always-on API service these collectors start with the API. On a host
+where the API sleeps, run `python -m src.x_radar_worker` on an always-on process
+sharing the same database and environment.
+[Filtered Stream](https://docs.x.com/x-api/posts/filtered-stream/introduction)
+[Powerstream](https://docs.x.com/x-api/powerstream/introduction)
+
+For push alerts, set `X_RADAR_WEBHOOK_SECRET` to the X app's OAuth 2.0 client
+secret. For an OAuth 1.0-only app use the consumer secret and set
+`X_RADAR_WEBHOOK_OAUTH1=true`. Register the public HTTPS path
+`/api/v1/trend-radar/x/activity` in **Toolbox → Webhooks**, then attach it to
+`news.new` and `trends.new` subscriptions in **Toolbox → Event subscriptions**.
+Choose a keyword for each subscription and a WOEID for location-specific trends.
+[X Activity](https://docs.x.com/x-api/activity/introduction)
+[Webhook setup](https://docs.x.com/x-api/webhooks/quickstart)
+
 ## Safe tenant smoke test
 
 Keep `DRY_RUN=true`, `POSTING_ENABLED=false`, and `HEADLESS=true` during this

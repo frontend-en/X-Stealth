@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -53,6 +55,17 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_model: str | None = None
     x_bearer_token: str | None = None
+    x_radar_keywords: str = "OpenAI,ChatGPT,Claude,AI automation,автоматизация ИИ"
+    x_radar_woeids: str = "1"
+    x_radar_language: str = Field(default="ru", pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")
+    x_radar_daily_budget_usd: Decimal = Field(default=Decimal("0.50"), ge=0, le=10000, decimal_places=3)
+    x_radar_news_item_budget_usd: Decimal = Field(default=Decimal("0.010"), gt=0, le=100, decimal_places=3)
+    x_radar_poll_minutes: int = Field(default=30, ge=5, le=1440)
+    x_radar_poll_enabled: bool = False
+    x_radar_stream_enabled: bool = False
+    x_radar_stream_mode: Literal["filtered", "powerstream"] = "filtered"
+    x_radar_webhook_secret: str | None = None
+    x_radar_webhook_oauth1: bool = False
     trend_radar_timezone: str = "Europe/Moscow"
     trend_radar_profile: str = (
         "Русскоязычный рынок России и СНГ: новые легальные и этичные модели заработка с помощью ИИ "

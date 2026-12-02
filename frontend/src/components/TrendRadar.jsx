@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUpRight, BookOpen, ChevronDown, Globe2, Radar, RefreshCw, Search, Target } from "lucide-react";
 import { getLatestTrendReport, getTrendReports, runTrendRadar } from "../api/client";
 import { Badge, Button, EmptyState, Loading, Notice, PageHeader, PanelHeader, SignalArtwork } from "./ui";
+import XRadarPanel from "./XRadarPanel";
 
 const platforms = { reddit: "Reddit", x: "X", web: "Веб" };
 const confidence = { high: ["Высокая", "positive"], medium: ["Средняя", "accent"], low: ["Низкая", "warning"] };
@@ -51,7 +52,10 @@ function Report({ report, archived, onLatest }) {
         {report.focusQuery ? <p className="quiet-text">Запрос — {report.focusQuery}</p> : null}
         <div className="report-stats"><div><span>Уверенность</span><Badge tone={tone}>{level}</Badge></div>
           <div><span>Источники</span><strong>{sources.length}</strong></div>
-          <div><span>Выборка X</span><strong>{report.xSignal?.availability === "unavailable" ? "Недоступна" : report.xSignal?.postsCount ?? "—"}</strong></div>
+          <div><span>{report.xSignal?.countMode === "total" ? "Посты в X за период" : "Выборка X"}</span>
+            <strong>{report.xSignal?.availability === "unavailable" ? "—" : report.xSignal?.postsCount ?? "—"}</strong>
+            {report.xSignal?.recentPosts != null ? <small>{report.xSignal.recentPosts} за 15 мин · ранее {report.xSignal.previousPosts}</small> : null}
+          </div>
         </div>
         {archived ? <Button variant="quiet" onClick={onLatest}>К свежему отчёту</Button> : null}
       </article>
@@ -188,6 +192,10 @@ export default function TrendRadar() {
         </form>
       </div>
     </section>
+    <XRadarPanel onResearch={(topic) => {
+      setQuery(topic);
+      document.getElementById("radar-query")?.focus();
+    }} />
     {busy ? <Loading>Исследование в процессе{(running ? query.trim() : automaticRun?.focusQuery) ? ` · ${running ? query.trim() : automaticRun.focusQuery}` : "…"}</Loading> : null}
     {loading ? <Loading>Загружаю отчёты…</Loading> : null}
     {failure ? <Notice tone="danger">Ошибка обновления. {failure}

@@ -6,7 +6,7 @@ and the ownership index for downloadable artifacts live in PostgreSQL.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
 import psycopg
@@ -198,6 +198,20 @@ class PostgresStore:
             );
             CREATE INDEX IF NOT EXISTS trend_reports_created_idx
                 ON trend_reports (created_at DESC);
+            CREATE TABLE IF NOT EXISTS x_radar_signals (
+                id TEXT PRIMARY KEY,
+                observed_at TIMESTAMPTZ NOT NULL,
+                payload JSONB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS x_radar_signals_observed_idx ON x_radar_signals (observed_at DESC);
+            CREATE TABLE IF NOT EXISTS x_radar_budget (
+                day DATE PRIMARY KEY,
+                reserved_milliusd INTEGER NOT NULL CHECK (reserved_milliusd >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS x_radar_leases (
+                name TEXT PRIMARY KEY,
+                expires_at TIMESTAMPTZ NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS artifact_records (
                 id TEXT PRIMARY KEY,
                 user_id TEXT,
@@ -581,6 +595,56 @@ class PostgresStore:
                 "SELECT id FROM users WHERE btrim(id) <> '' ORDER BY id"
             )
             return [str(row["id"]) for row in cursor.fetchall()]
+
+    def reserve_x_radar_budget(self, day: date, amount: int, maximum: int) -> bool:
+        if not 0 < amount <= maximum:
+            return False
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO x_radar_budget AS budget (day, reserved_milliusd) VALUES (%s, %s)
+                ON CONFLICT (day) DO UPDATE SET reserved_milliusd = budget.reserved_milliusd + EXCLUDED.reserved_milliusd
+                WHERE budget.reserved_milliusd + EXCLUDED.reserved_milliusd <= %s""",
+                (day, amount, maximum),
+            )
+            return cursor.rowcount == 1
+
+    def x_radar_reserved_budget(self, day: date) -> int:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT reserved_milliusd FROM x_radar_budget WHERE day = %s", (day,))
+            row = cursor.fetchone()
+            return row["reserved_milliusd"] if row else 0
+
+    def claim_x_radar_lease(self, name: str, duration: timedelta) -> bool:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO x_radar_leases AS lease (name, expires_at) VALUES (%s, NOW() + %s)
+                ON CONFLICT (name) DO UPDATE SET expires_at = EXCLUDED.expires_at WHERE lease.expires_at <= NOW()""",
+                (name, duration),
+            )
+            return cursor.rowcount == 1
+
+    def save_x_radar_signals(self, signals: list[tuple[str, datetime, dict[str, Any]]], *, immutable: bool = False) -> None:
+        if not signals:
+            return
+        with self._connect() as connection, connection.cursor() as cursor:
+            insert = "INSERT INTO x_radar_signals AS signal (id, observed_at, payload) VALUES (%s, %s, %s)"
+            conflict = "ON CONFLICT (id) DO NOTHING" if immutable else (
+                "ON CONFLICT (id) DO UPDATE SET observed_at = EXCLUDED.observed_at, payload = EXCLUDED.payload "
+                "WHERE signal.observed_at <= EXCLUDED.observed_at"
+            )
+            cursor.executemany(f"{insert} {conflict}", [(key, timestamp, Jsonb(payload)) for key, timestamp, payload in signals])
+
+    def list_x_radar_signals(self, prefix: str, since: datetime, limit: int) -> list[dict[str, Any]]:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT payload FROM x_radar_signals WHERE starts_with(id, %s) AND observed_at >= %s
+                ORDER BY observed_at DESC, id LIMIT %s""", (prefix, since, limit),
+            )
+            return [row["payload"] for row in cursor.fetchall()]
+
+    def prune_x_radar_signals(self, before: datetime) -> None:
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("DELETE FROM x_radar_signals WHERE observed_at < %s", (before,))
 
     def insert_trend_report(self, payload: dict[str, Any]) -> bool:
         self.ensure_schema()

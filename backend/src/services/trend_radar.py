@@ -6,9 +6,8 @@ import asyncio
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any
-from urllib.parse import urlencode, urlparse
-from urllib.request import Request, urlopen
+from typing import Any, Protocol
+from urllib.parse import urlparse
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
@@ -17,6 +16,7 @@ from loguru import logger
 from src.api.schemas import TrendMoodCluster, TrendOpportunity, TrendReport, TrendSource, TrendXSignal, valid_target_url
 from src.config import Settings
 from src.database import PostgresStore
+from src.services.x_radar import XRadar
 
 RUN_TIMEOUT_SECONDS = 8 * 60
 STALE_AFTER = timedelta(minutes=10)
@@ -182,57 +182,8 @@ class OpenAITrendResearchClient:
         return result
 
 
-class XTrendClient:
-    """Read-only X API client used only to corroborate already discovered topics."""
-
-    def __init__(self, bearer_token: str | None) -> None:
-        self.bearer_token = bearer_token
-
-    async def collect(self, candidates: list[dict[str, Any]], window_hours: int) -> list[dict[str, Any]]:
-        if not self.bearer_token:
-            return []
-        results = []
-        for candidate in candidates[:3]:
-            topic = str(candidate.get("topic") or "").strip()
-            if not topic:
-                continue
-            phrase = topic.replace('"', "")
-            query = f'"{phrase}" lang:ru -is:retweet'
-            try:
-                results.append(await asyncio.to_thread(self._search, topic, query, window_hours))
-            except Exception as exc:
-                results.append({"topic": topic, "query": query, "error": str(exc), "postsCount": 0, "engagement": 0, "sources": []})
-        return results
-
-    def _search(self, topic: str, query: str, window_hours: int) -> dict[str, Any]:
-        start = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        params = urlencode(
-            {
-                "query": query,
-                "start_time": start,
-                "max_results": 25,
-                "tweet.fields": "created_at,public_metrics",
-            }
-        )
-        request = Request(
-            f"https://api.x.com/2/tweets/search/recent?{params}",
-            headers={"Authorization": f"Bearer {self.bearer_token}"},
-        )
-        with urlopen(request, timeout=20) as response:  # nosec B310 - fixed HTTPS X API endpoint
-            payload = json.loads(response.read().decode("utf-8"))
-        now = datetime.now(timezone.utc)
-        posts = [post for post in payload.get("data") or []
-                 if _in_window(post.get("created_at"), now, window_hours)]
-        engagement = sum(
-            sum(int(value or 0) for value in (post.get("public_metrics") or {}).values())
-            for post in posts
-        )
-        sources = [
-            {"platform": "x", "title": f"X: {topic}", "url": f"https://x.com/i/web/status/{post['id']}", "publishedAt": post.get("created_at"), "summary": post.get("text", "")[:400]}
-            for post in posts[:3]
-            if post.get("id")
-        ]
-        return {"topic": topic, "query": query, "postsCount": len(posts), "engagement": engagement, "sources": sources}
+class TrendSignalClient(Protocol):
+    async def collect(self, candidates: list[dict[str, Any]], window_hours: int) -> list[dict[str, Any]]: ...
 
 
 class TrendRadarService:
@@ -242,13 +193,14 @@ class TrendRadarService:
         store: PostgresStore,
         user_id: str,
         researcher: OpenAITrendResearchClient | None = None,
-        x_client: XTrendClient | None = None,
+        x_client: TrendSignalClient | None = None,
     ) -> None:
         self.settings = settings
         self.user_id = _require_owner(user_id)
         self.reports = TrendReportStore(store, self.user_id)
         self.researcher = researcher or OpenAITrendResearchClient(settings)
-        self.x_client = x_client or XTrendClient(settings.x_bearer_token)
+        self.x_client = x_client
+        self.native_x = XRadar(settings, store)
         self.log = logger.bind(component="trend_radar")
 
     async def run_today(self, *, force: bool = False, focus_query: str = "") -> TrendReport:
@@ -313,15 +265,18 @@ class TrendRadarService:
         for channel, discovery in channels.items():
             if isinstance(discovery, Exception):
                 self.log.bind(channel=channel).warning("Radar source unavailable", error_type=type(discovery).__name__)
-        if all(discovery is None for discovery in clean.values()):
-            raise SourcesUnavailable("Источники Reddit и веб-поиска недоступны.")
         reddit, web = clean["reddit"] or {}, clean["web"] or {}
         candidates = _candidates(reddit, web)
+        x_signals = []
         try:
-            x_signals = await self.x_client.collect(candidates, window) if self.settings.x_bearer_token else []
+            if self.settings.x_bearer_token:
+                x_signals = await self.x_client.collect(candidates, window) if self.x_client else (
+                    await self.native_x.collect_report(candidates, window, focus)
+                )
         except Exception as exc:
             self.log.bind(channel="x").warning("Radar source unavailable", error_type=type(exc).__name__)
-            x_signals = []
+        if all(discovery is None for discovery in clean.values()) and not x_signals:
+            raise SourcesUnavailable("Источники Reddit, веб-поиска и X недоступны.")
         payload = await self.researcher.synthesize(profile, window, reddit, web, x_signals, focus)
         self._build_report(report, payload, x_signals, reddit, web)
 
@@ -345,12 +300,11 @@ class TrendRadarService:
                 except ValueError:
                     continue
         sources = list({source["url"]: TrendSource.model_validate(source) for source in verified}.values())[:12]
-        has_reddit = any(source.platform == "reddit" for source in sources)
-        has_independent = any(source.platform in {"web", "x"} for source in sources)
+        has_independent_sources = len({source.platform for source in sources}) >= 2
         warnings = _strings(payload.get("warnings"), 10, 450)
-        x_available = any(not signal.get("error") for signal in x_signals)
-        report.providerCounts["x"] = int(selected_signal.get("postsCount", 0)) if x_available else None
-        if not has_reddit or not has_independent:
+        x_available = bool(selected_signal)
+        report.providerCounts["x"] = int(selected_signal.get("postsCount") or 0) if x_available else None
+        if not has_independent_sources:
             warnings.append("Недостаточно независимых источников для подтверждения темы.")
 
         report.topic = (topic or "Тренд не подтверждён")[:240]
@@ -365,10 +319,15 @@ class TrendRadarService:
             engagement=int(selected_signal.get("engagement") or 0),
             query=str(selected_signal.get("query") or ""),
             availability="available" if x_available else "unavailable",
+            countMode=selected_signal.get("countMode", "sample"),
+            recentPosts=selected_signal.get("recentPosts"),
+            previousPosts=selected_signal.get("previousPosts"),
         )
         report.warnings = warnings
-        report.confidence = "high" if has_reddit and has_independent and report.xSignal.postsCount >= 10 else "medium" if has_reddit and has_independent else "low"
-        report.status = "completed" if has_reddit and has_independent else "insufficient_data"
+        report.confidence = "high" if has_independent_sources and report.xSignal.postsCount >= 10 else (
+            "medium" if has_independent_sources else "low"
+        )
+        report.status = "completed" if has_independent_sources else "insufficient_data"
         report.pipelineContext = json.dumps(
             {
                 "topic": report.topic,

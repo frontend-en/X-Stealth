@@ -240,6 +240,18 @@ export function getLatestTrendReport() {
   return request("/api/v1/trend-radar/latest");
 }
 
+export function getXRadarFeed() {
+  return request("/api/v1/trend-radar/x");
+}
+
+export function refreshXRadarFeed() {
+  return request("/api/v1/trend-radar/x/refresh", { method: "POST" });
+}
+
+export function getXRadarLocations() {
+  return request("/api/v1/trend-radar/x/locations", { method: "POST" });
+}
+
 export function getTrendReports(limit = 30) {
   return request(`/api/v1/trend-radar?limit=${limit}`);
 }

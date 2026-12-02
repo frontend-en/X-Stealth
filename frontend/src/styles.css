@@ -404,6 +404,16 @@ progress::-moz-progress-bar { background: var(--accent); }
 .report-region { min-width: 0; }
 .report-region:empty { display: none; }
 .radar-provider-status { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; padding: 8px 0 0; color: var(--subtle); font-size: .8125rem; }
+.x-radar-panel { display: grid; gap: 12px; }
+.x-radar-tabs, .x-radar-signal-meta, .x-radar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.x-radar-tabs button { font: inherit; color: inherit; background: var(--surface-muted); border: 1px solid transparent; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.x-radar-tabs button[aria-pressed="true"] { border-color: currentColor; font-weight: 700; }
+.x-radar-list, .x-radar-locations { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.x-radar-signal { display: grid; gap: 6px; padding: 12px 14px; border-radius: 10px; background: var(--surface-muted); overflow-wrap: anywhere; }
+.x-radar-signal p { margin: 0; }
+.x-radar-signal-meta, .x-radar-locations small { color: var(--subtle); font-size: .8125rem; }
+.x-radar-actions a { display: inline-flex; gap: 4px; align-items: center; }
+.x-radar-locations { max-height: 15rem; overflow: auto; margin: 8px 0 2px; }
 .report-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 15px; align-items: stretch; }
 .report-summary { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 12px; }
 .report-summary h2 { font-size: clamp(1.35rem, 2.4vw, 1.95rem); letter-spacing: -.047em; }
