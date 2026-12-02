@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowRight, Bot, ChevronDown, ExternalLink, FileText, History, MessageSquare, Pencil, Plus, Radar, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowRight, Bot, ChevronDown, ExternalLink, FileText, History, Pencil, Plus, Radar, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react";
 import {
   API_BASE_URL,
   createConversation,
@@ -423,9 +423,9 @@ export default function AiStudio({ sessionNumber, drafts, onNavigateSession, onN
         {historyError ? <Notice tone="warning">История недоступна. <Button variant="quiet" onClick={refreshSessions}>Повторить</Button></Notice> : null}
         {sessions.length ? <ul className="session-list">
           {sessions.map((session) => <li className={session.sessionNumber === sessionNumber ? "current" : ""} key={session.id}>
-            <button type="button" className="session-select" aria-current={session.sessionNumber === sessionNumber ? "page" : undefined}
+            <button type="button" className="session-select" title={session.title} aria-current={session.sessionNumber === sessionNumber ? "page" : undefined}
               onClick={() => { onNavigateSession(session.sessionNumber); setMobilePanel(""); }}>
-              <MessageSquare size={16} aria-hidden="true" /><span><strong>{session.title}</strong><small>{dateTime(session.updatedAt)}{session.lastRunStatus ? " · " + statusLabel(session.lastRunStatus) : ""}</small>{session.lastMessagePreview ? <small>{session.lastMessagePreview}</small> : null}</span>
+              <span className="session-title">{session.title}</span>
             </button>
             <button type="button" className="button button-icon session-delete" aria-label={`Удалить сессию №${session.sessionNumber}`}
               onClick={() => { setDeleteError(""); setSessionToDelete(session); }}><Trash2 size={16} aria-hidden="true" /></button>
